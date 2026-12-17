@@ -48,22 +48,21 @@ jobs:
           esphome -s sdm_ref "${REL_TAG}" compile firmware/esp32-dac.yaml
           esphome -s sdm_ref "${REL_TAG}" compile firmware/esp32-s3-dac.yaml
 
-          ESP32_DIR="firmware/.esphome/build/sdm-link-dac/.pioenvs/sdm-link-dac"
-          ESP32S3_DIR="firmware/.esphome/build/sdm-link-s3-dac/.pioenvs/sdm-link-s3-dac"
-
-          cp "${ESP32_DIR}/firmware.factory.bin" dist/sdm-link-esp32.factory.bin
-          if [ -f "${ESP32_DIR}/firmware.ota.bin" ]; then
-            cp "${ESP32_DIR}/firmware.ota.bin" dist/sdm-link-esp32.ota.bin
-          else
-            cp "${ESP32_DIR}/firmware.bin" dist/sdm-link-esp32.ota.bin
+          ESP32_FACTORY=$(find firmware/.esphome/build/sdm-link-dac -name "firmware.factory.bin" | head -n 1)
+          ESP32_OTA=$(find firmware/.esphome/build/sdm-link-dac -name "firmware.ota.bin" | head -n 1)
+          if [ -z "${ESP32_OTA}" ]; then
+            ESP32_OTA=$(find firmware/.esphome/build/sdm-link-dac -name "firmware.bin" | head -n 1)
           fi
+          cp "${ESP32_FACTORY}" dist/sdm-link-esp32.factory.bin
+          cp "${ESP32_OTA}" dist/sdm-link-esp32.ota.bin
 
-          cp "${ESP32S3_DIR}/firmware.factory.bin" dist/sdm-link-esp32-s3.factory.bin
-          if [ -f "${ESP32S3_DIR}/firmware.ota.bin" ]; then
-            cp "${ESP32S3_DIR}/firmware.ota.bin" dist/sdm-link-esp32-s3.ota.bin
-          else
-            cp "${ESP32S3_DIR}/firmware.bin" dist/sdm-link-esp32-s3.ota.bin
+          ESP32S3_FACTORY=$(find firmware/.esphome/build/sdm-link-s3-dac -name "firmware.factory.bin" | head -n 1)
+          ESP32S3_OTA=$(find firmware/.esphome/build/sdm-link-s3-dac -name "firmware.ota.bin" | head -n 1)
+          if [ -z "${ESP32S3_OTA}" ]; then
+            ESP32S3_OTA=$(find firmware/.esphome/build/sdm-link-s3-dac -name "firmware.bin" | head -n 1)
           fi
+          cp "${ESP32S3_FACTORY}" dist/sdm-link-esp32-s3.factory.bin
+          cp "${ESP32S3_OTA}" dist/sdm-link-esp32-s3.ota.bin
 
       - name: Generate ESP-Web-Tools & ESPHome OTA manifest.json
         env:
@@ -123,7 +122,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
