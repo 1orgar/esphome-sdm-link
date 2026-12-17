@@ -151,8 +151,9 @@ bool DirectI2SAudioSink::open_or_reconfig_i2s_locked(uint32_t hw_rate, uint8_t h
   i2s_std_slot_config_t slot_cfg = make_slot_config(this->cfg_.comm_format, hw_slot_bits);
 
   if (!this->chan_initialized_) {
+    using I2SPortId = decltype(i2s_chan_config_t{}.id);
     i2s_chan_config_t chan_cfg =
-        I2S_CHANNEL_DEFAULT_CONFIG(static_cast<i2s_port_t>(this->cfg_.i2s_port), I2S_ROLE_MASTER);
+        I2S_CHANNEL_DEFAULT_CONFIG(static_cast<I2SPortId>(this->cfg_.i2s_port), I2S_ROLE_MASTER);
     chan_cfg.dma_desc_num = this->cfg_.dma_desc_num;
     chan_cfg.dma_frame_num = this->cfg_.dma_frame_num;
     chan_cfg.auto_clear = true;
