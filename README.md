@@ -1,38 +1,38 @@
-# `esphome-sdm-link` — ESPHome External Component для протокола `SDM-Link v1`
+# `esphome-sdm-link` — SDM-Link v1 External Component for ESPHome
 
 [![CI](https://github.com/1orgar/esphome-sdm-link/actions/workflows/ci.yml/badge.svg)](https://github.com/1orgar/esphome-sdm-link/actions/workflows/ci.yml)
 [![Release Firmware](https://github.com/1orgar/esphome-sdm-link/actions/workflows/release.yml/badge.svg)](https://github.com/1orgar/esphome-sdm-link/actions/workflows/release.yml)
 
-Нативный приёмник бинарного изохронного аудио-протокола **[`SDM-Link v1`](https://sdm-lab.org/spec/)** ([IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/)) для микроконтроллеров семейства **ESP32 / ESP32-S3 / ESP32-P4 / ESP32-C6** под управлением **ESPHome** (ESP-IDF ≥ 5.0).
+Native bit-perfect **[`SDM-Link v1`](https://sdm-lab.org/spec/)** ([IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/)) isochronous network audio receiver external component for **ESP32 / ESP32-S3 / ESP32-P4 / ESP32-C6** microcontrollers running **ESPHome** (ESP-IDF ≥ 5.0).
 
-Превращает плату ESP32 с внешним I²S ЦАПом (`PCM5102A`, `ES9038Q2M`, `AK4493`, `CS43131`, `MAX98357A` и др.) в малошумящий bit-perfect сетевой аудио-эндпоинт с интеграцией в **Home Assistant**, проходящий все **7 из 7 этапов RFC-аудита совместимости** (`sdm-ctl --verify-sdm-link`).
-
----
-
-## Возможности
-
-- **Полный стек `SDM-Link v1` (`:49153/tcp+udp`)**
-  - **Mode A (`FlagUDPIso = 0x08`)** — MTU-фиксированные изохронные UDP-датаграммы (`1360 B` = `16 B` `"SU"` + `1344 B` payload), маркировка **DSCP `EF (0xB8)`**, кольцо переупорядочивания без аллокаций в горячем цикле, мгновенный селективный дозапрос потерь **`AckNACK` ARQ** и обратный маяк заполнения буфера **`20 Гц SACK` (`BufferFillPermille`)** для плавной подстройки PI-PLL отправителя под локальный кварц ЦАПа.
-  - **Mode B (`FlagUDPIso = 0x00`)** — синхронный Pure TCP fallback в том же управляющем сокете.
-  - **In-Band `"SDMR"` (`True Gapless` + `Multi-Rate Hot-Switch`)** — бесшовная смена треков без разрыва I²S BCLK/LRCLK/MCLK (`AckGapless = 0x0020`) и переключение частоты дискретизации на лету внутри одной TCP/UDP-сессии.
-  - **Zero-DC Clock-Hold `"SDMH"`** — удержание PLL ЦАПа без щелчков истинной тишиной (`0x00` PCM, `0x69` Native DSD, чередующийся `0x05696900`/`0xFA696900` DoP) на время пауз и межтрековых переходов.
-  - **Сквозная верификация бит-перфектности `"SDMV"` (`FlagStreamCRC`)** — побитовый расчёт IEEE 802.3 `CRC-32` непосредственно на срезе записи в I²S DMA и математическая сверка с `StreamCRC32` отправителя (`AckVerified = 0x0080`).
-- **Два аудио-бэкенда на выбор**
-  1. **`mode: i2s_direct` (по умолчанию, рекомендуется)** — прямой драйвер **ESP-IDF 5.x `driver/i2s_std.h`** в выделенной высокоприоритетной задаче FreeRTOS на `Core 1` (`APP_CPU`), поддержка **APLL**, `MCLK` (`128x`/`256x`/`384x`/`512x`), `16/24/32-bit` PCM до `384 кГц`, упаковки **Native DSD → DoP (`0x05/0xFA`)** без потерь (`dsd_mode: dop`) либо прямого 1-битного вывода (`dsd_mode: native`), аппаратных пинов `mute_pin` и `dsd_pin`.
-  2. **`mode: speaker`** — передача PCM-потока в стандартный пайплайн ESPHome `speaker:` (`i2s_audio`, `resampler`, `mixer`) для совместного использования акустики с голосовыми уведомлениями Home Assistant.
-- **Автоматическое использование PSRAM**
-  - При наличии PSRAM (например, на `ESP32-S3` / `ESP32-WROVER` / `ESP32-P4`) SPSC джиттер-кольцо и буфер ARQ автоматически размещаются в `SPIRAM`, оставляя внутреннюю SRAM свободной для Wi-Fi и стека Home Assistant API.
-- **Двойное автообнаружение в сети (`zero-config`)**
-  - **DNS-SD / mDNS**: публикация `_sdmlink._tcp.local.` с TXT-записями `proto=sdmlink-v1`, `udp=iso`, `mtu=1360`, `features=reconfig,clock-hold,stream-crc`.
-  - **UPnP / SSDP**: встроенный responder `urn:sdm-lab:service:SDMLink:1` (`239.255.255.250:1900`, `TTL=4` для межсетевых VLAN SSDP-релеев) с заголовками `X-SDM-LINK` и `X-SDM-LINK-NAME` — работает с `sdm-ctl --send-sdm-link auto` из коробки.
+Turns an ESP32 board paired with an external I²S DAC (`PCM5102A`, `ES9038Q2M`, `AK4493`, `CS43131`, `MAX98357A`, etc.) into a low-noise, DAC-asynchronous network audio endpoint with native **Home Assistant** telemetry and controls — passing all **7 / 7 RFC conformance checks** (`sdm-ctl --verify-sdm-link`).
 
 ---
 
-## Способы подключения в ESPHome YAML
+## Key Features
 
-### Вариант 1 — В одну строку через `packages:` (компонент + все сенсоры Home Assistant)
+- **Full `SDM-Link v1` Wire Protocol Stack (`:49153/tcp+udp`)**
+  - **Mode A (`FlagUDPIso = 0x08`)** — MTU-locked `1360 B` isochronous UDP datagrams (`16 B` `"SU"` header + `1344 B` frame-aligned payload), **DSCP `EF (0xB8)`** socket QoS, zero-allocation O(1) sequence reorder ring, instant selective **`AckNACK` ARQ** packet-loss recovery, and **`20 Hz SACK` (`BufferFillPermille`)** buffer telemetry driving the sender's smooth PI-PLL pacer against the DAC's local crystal oscillator.
+  - **Mode B (`FlagUDPIso = 0x00`)** — synchronous Pure TCP fallback over the persistent control connection.
+  - **In-Band `"SDMR"` (`True Gapless` & `Multi-Rate Hot-Switch`)** — seamless track transitions without interrupting I²S `BCLK`/`LRCLK`/`MCLK` (`AckGapless = 0x0020`), plus dynamic on-the-fly sample-rate switching inside a single TCP/UDP session.
+  - **Zero-DC Clock-Hold `"SDMH"`** — keeps the external DAC PLL locked across pauses and track boundaries using clickless zero-DC silence (`0x00` PCM, balanced `0x69` Native DSD, alternating `0x05696900` / `0xFA696900` DoP).
+  - **End-to-End Bit-Perfect Verification `"SDMV"` (`FlagStreamCRC`)** — computes IEEE 802.3 `CRC-32` directly on the hardware I²S DMA commit slice and verifies 100% bit-exact delivery against the sender's pre-network `StreamCRC32` (`AckVerified = 0x0080`).
+- **Two Selectable Audio Backends**
+  1. **`mode: i2s_direct` (Default, Recommended)** — direct **ESP-IDF `driver/i2s_std.h`** DMA engine running in a dedicated high-priority FreeRTOS task pinned to `Core 1` (`APP_CPU`) with IRAM-safe I²S ISR (`CONFIG_I2S_ISR_IRAM_SAFE`), **APLL** support, configurable `MCLK` (`128x` / `256x` / `384x` / `512x`), `16 / 24 / 32-bit` PCM up to `384 kHz`, lossless **Native DSD → DoP (`0x05/0xFA`)** packing (`dsd_mode: dop`) or raw 1-bit Native DSD output (`dsd_mode: native`), and hardware `mute_pin` / `dsd_pin` GPIO control.
+  2. **`mode: speaker`** — forwards incoming PCM streams into an existing ESPHome `speaker:` pipeline (`i2s_audio`, `resampler`, `mixer`) so the same DAC/amplifier can be shared with Home Assistant TTS announcements.
+- **PSRAM-Aware Lock-Free Buffering**
+  - Automatically allocates the lock-free SPSC audio jitter ring and UDP ARQ reorder slots in `SPIRAM` when PSRAM is available (e.g., `ESP32-S3` / `ESP32-WROVER` / `ESP32-P4`), keeping internal SRAM free for Wi-Fi and the Home Assistant API stack.
+- **Dual Zero-Config Network Discovery**
+  - **DNS-SD / mDNS**: advertises `_sdmlink._tcp.local.` with `proto=sdmlink-v1`, `udp=iso`, `mtu=1360`, `features=reconfig,clock-hold,stream-crc` TXT records.
+  - **UPnP / SSDP**: built-in `urn:sdm-lab:service:SDMLink:1` multicast responder (`239.255.255.250:1900`, `TTL=4` for cross-VLAN SSDP relays) with `X-SDM-LINK` and `X-SDM-LINK-NAME` headers — works out of the box with [`sdm-ctl --send-sdm-link auto`](https://github.com/1orgar/sdm-ctl).
 
-Достаточно переопределить пины I²S в `substitutions:` и подключить удалённый пакет из GitHub:
+---
+
+## Quick Start in ESPHome YAML
+
+### Option 1 — Single-Line Import via `packages:` (Component + All Home Assistant Entities)
+
+Override your I²S pins in `substitutions:` and import a ready-made remote package directly from GitHub:
 
 ```yaml
 substitutions:
@@ -42,19 +42,19 @@ substitutions:
   sdm_max_pcm_rate: "192000"
 
 packages:
-  # Полный пакет (I2S Direct + сенсоры, статус, кнопка сброса и switch блокировки):
+  # Full package (Direct I2S DMA + HA sensors, status, input lock switch & buttons):
   sdm_link: github://1orgar/esphome-sdm-link/packages/sdm_link_i2s.yaml@main
 
-  # Либо минимальный пакет без лишних сущностей Home Assistant:
+  # Or minimal transport-only package (zero extra Home Assistant entities):
   # sdm_link: github://1orgar/esphome-sdm-link/packages/sdm_link_i2s_minimal.yaml@main
 
-  # Либо пакет для ESP32-S3 с PSRAM (256 КБ) и DSD-over-PCM (DoP до DSD128 / 384 кГц):
+  # Or ESP32-S3 PSRAM (256 KB) + DSD-over-PCM (DoP up to DSD128 / 384 kHz) package:
   # sdm_link: github://1orgar/esphome-sdm-link/packages/sdm_link_s3_dsd_dop.yaml@main
 ```
 
-### Вариант 2 — Напрямую через `external_components:` (полный ручной контроль)
+### Option 2 — Direct `external_components:` Configuration (Full Manual Control)
 
-Подключите репозиторий через GitHub shorthand `github://1orgar/esphome-sdm-link@main` (или привяжите к релизному тегу `@v0.1.0`):
+Import `sdm_link` via GitHub shorthand (`@main` or pinned to a release tag such as `@v0.1.0`). Using `framework: type: esp-idf` and `power_save_mode: none` on Wi-Fi is strongly recommended to eliminate modem-sleep UDP jitter:
 
 ```yaml
 esp32:
@@ -70,7 +70,7 @@ wifi:
 mdns:
 
 external_components:
-  - source: github://1orgar/esphome-sdm-link@main
+  - source: github://1orgar/esphome-sdm-link@v0.1.0
     components: [sdm_link]
 
 sdm_link:
@@ -81,8 +81,8 @@ sdm_link:
   bclk_pin: GPIO26
   lrclk_pin: GPIO25
   dout_pin: GPIO22
-  # mclk_pin: GPIO0          # Опционально (для ЦАПов, требующих внешний MCLK)
-  # mute_pin:                # Опционально (например, XSMT на PCM5102A)
+  # mclk_pin: GPIO0          # Optional (for DACs requiring external MCLK)
+  # mute_pin:                # Optional (e.g., PCM5102A XSMT soft-mute pin)
   #   number: GPIO21
   #   inverted: true
   use_apll: true
@@ -90,81 +90,81 @@ sdm_link:
   dsd_mode: reject           # reject | dop | native
 ```
 
-### Вариант 3 — Готовые манифесты с `dashboard_import:` и бинарные релизы (`manifest.json`)
+### Option 3 — Adoptable Manifests (`dashboard_import:`) & Pre-Built Releases (`manifest.json`)
 
-- В папке [`firmware/`](firmware/) лежат готовые самодостаточные манифесты ([`firmware/esp32-dac.yaml`](firmware/esp32-dac.yaml), [`firmware/esp32-s3-dac.yaml`](firmware/esp32-s3-dac.yaml)) с поддержкой `dashboard_import:`, `improv_serial:` и `captive_portal:`.
-- При пуше тега `v*` GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) автоматически собирает `.factory.bin`, `.ota.bin` и публикует `manifest.json`, совместимый с **ESP-Web-Tools** и **ESPHome `update: platform: http_request`**.
+- [`firmware/`](firmware/) provides standalone adoptable manifests ([`firmware/esp32-dac.yaml`](firmware/esp32-dac.yaml) and [`firmware/esp32-s3-dac.yaml`](firmware/esp32-s3-dac.yaml)) with `dashboard_import:`, `improv_serial:`, and `captive_portal:`.
+- Tagged releases ([Releases](https://github.com/1orgar/esphome-sdm-link/releases)) publish pre-compiled `.factory.bin` and `.ota.bin` images alongside a `manifest.json` compatible with **ESP-Web-Tools** and **ESPHome `update: platform: http_request`**.
 
-Готовые примеры находятся в папке [`examples/`](examples/):
-- [`examples/one-line-package.yaml`](examples/one-line-package.yaml) — подключение в одну строку через `packages:`.
-- [`examples/esp32-i2s-dac-direct.yaml`](examples/esp32-i2s-dac-direct.yaml) — классический ESP32 + внешний I²S ЦАП + полный набор сенсоров Home Assistant.
-- [`examples/esp32-s3-psram-dsd-dop.yaml`](examples/esp32-s3-psram-dsd-dop.yaml) — ESP32-S3 с Octal PSRAM (256 КБ буфер), поддержкой `DSD64/DSD128` через `DoP` и триггером питания усилителя.
-- [`examples/esp32-esphome-speaker.yaml`](examples/esp32-esphome-speaker.yaml) — вывод в стандартный микшер `speaker:` ESPHome.
+Complete example configurations are available in [`examples/`](examples/):
+- [`examples/one-line-package.yaml`](examples/one-line-package.yaml) — single-line `packages:` import.
+- [`examples/esp32-i2s-dac-direct.yaml`](examples/esp32-i2s-dac-direct.yaml) — classic ESP32 + external I²S DAC + full Home Assistant entity suite.
+- [`examples/esp32-s3-psram-dsd-dop.yaml`](examples/esp32-s3-psram-dsd-dop.yaml) — ESP32-S3 with Octal PSRAM (256 KB ring), lossless `DSD64/DSD128 → DoP`, and automatic 12V amplifier trigger relay.
+- [`examples/esp32-esphome-speaker.yaml`](examples/esp32-esphome-speaker.yaml) — integration with ESPHome's `speaker:` / `mixer` / `resampler` pipeline.
 
 ---
 
-## Справочник параметров `sdm_link:`
+## Configuration Reference (`sdm_link:`)
 
-| Параметр | По умолчанию | Описание |
+| Option | Default | Description |
 | :--- | :---: | :--- |
-| `name` | `friendly_name` | Имя эндпоинта в SSDP (`X-SDM-LINK-NAME`) и логах |
-| `port` | `49153` | TCP-порт управления и Mode B fallback |
-| `udp_port` | `= port` | UDP-порт изохронного аудиопотока (Mode A) |
-| `mode` | `i2s_direct` | `i2s_direct` (прямой ESP-IDF I²S DMA) или `speaker` (пайплайн ESPHome) |
-| `i2s_port` | `0` | Номер аппаратного контроллера I²S (`0` или `1`) |
-| `bclk_pin` | — | GPIO тактовой линии Bit Clock (`BCLK` / `SCK`) |
-| `lrclk_pin` (`ws_pin`) | — | GPIO выбора канала Word Select (`LRCLK` / `WS` / `LCK`) |
-| `dout_pin` | — | GPIO выхода данных (`DOUT` / `DIN` на ЦАПе) |
-| `mclk_pin` | не задан | Опциональный GPIO мастер-клока (`MCLK`) |
-| `mute_pin` | не задан | Опциональный GPIO аппаратного Mute ЦАПа (поддерживает `inverted: true`) |
-| `dsd_pin` | не задан | Опциональный GPIO индикации режима Native DSD (`HIGH` при `dsd_mode: native`) |
-| `comm_format` | `stand_i2s` | Формат шины: `stand_i2s` (Philips), `stand_msb` (Left-Justified), `stand_pcm_short` |
-| `slot_bit_width` | `32` | Разрядность I²S-слота (`32` — безпотерьное MSB-выравнивание 16/24/32 бит; либо `16`) |
-| `mclk_multiple` | `256` | Множитель `MCLK` (`128`, `256`, `384`, `512`; авто-снижение до `128` при `> 192 кГц`) |
-| `use_apll` | `true` | Использовать прецизионный Audio PLL (на чипах с `SOC_I2S_SUPPORTS_APLL`) |
-| `max_pcm_rate` | `384000` | Максимальная принимаемая частота PCM в Гц (`8000..768000`) |
-| `dsd_mode` | `reject` | `reject` (только PCM/DoP), `dop` (упаковка Native DSD → DoP 2×Fs), `native` (сырой 1-бит DSD) |
-| `max_dsd_multiplier` | авто | Максимальный множитель DSD (`0`, `64`, `128`, `256`, `512`) |
-| `buffer_size` | `65536` | Размер SPSC кольца аудио-буфера в байтах (`16384..524288`) |
-| `target_buffer_ms` | `100` | Целевое окно буферизации в мс (удерживается на уровне `~65%` PI-PLL отправителя) |
-| `reorder_slots` | `32` | Число слотов ARQ-кольца UDP (`16`, `32`, `64`, `128`) |
-| `prebuffer_packets` | `8` | Число стартовых UDP-пакетов до начала чтения в DMA |
-| `use_psram` | `true` | Размещать буферы в PSRAM при её наличии |
-| `clock_hold_ms` | `5000` | Длительность удержания PLL ЦАПа тишиной в мс (`0..60000`) |
-| `enable_mdns` | `true` | Публиковать `_sdmlink._tcp` через компонент `mdns:` |
-| `enable_ssdp` | `true` | Включить встроенный UPnP SSDP responder (`239.255.255.250:1900`) |
-| `on_stream_start` | — | Автоматизация ESPHome при старте аудиопотока |
-| `on_stream_stop` | — | Автоматизация ESPHome при завершении аудиопотока |
-| `on_xrun` | — | Автоматизация ESPHome при опустошении DMA-буфера (XRUN) |
+| `name` | `friendly_name` | Endpoint display name advertised in SSDP (`X-SDM-LINK-NAME`) and logs |
+| `port` | `49153` | TCP control & Mode B fallback listen port |
+| `udp_port` | `= port` | Isochronous UDP audio listen port (Mode A) |
+| `mode` | `i2s_direct` | `i2s_direct` (direct ESP-IDF I²S DMA) or `speaker` (ESPHome speaker pipeline) |
+| `i2s_port` | `0` | Hardware I²S controller index (`0` or `1`) |
+| `bclk_pin` | — | I²S Bit Clock GPIO (`BCLK` / `SCK`) |
+| `lrclk_pin` (`ws_pin`) | — | I²S Word Select GPIO (`LRCLK` / `WS` / `LCK`) |
+| `dout_pin` | — | I²S Data Out GPIO (`DOUT` / `DIN` on DAC) |
+| `mclk_pin` | unset | Optional Master Clock GPIO (`MCLK`) |
+| `mute_pin` | unset | Optional hardware DAC mute GPIO (supports full pin schema with `inverted: true`) |
+| `dsd_pin` | unset | Optional Native DSD mode indicator GPIO (driven `HIGH` during `dsd_mode: native`) |
+| `comm_format` | `stand_i2s` | Bus format: `stand_i2s` (Philips), `stand_msb` (Left-Justified), `stand_pcm_short` |
+| `slot_bit_width` | `32` | I²S slot width (`32` for lossless MSB-aligned 16/24/32-bit framing, or `16`) |
+| `mclk_multiple` | `256` | `MCLK` multiplier (`128`, `256`, `384`, `512`; auto-stepped to `128` above `192 kHz`) |
+| `use_apll` | `true` | Use fractional Audio PLL on SoCs with `SOC_I2S_SUPPORTS_APLL` |
+| `max_pcm_rate` | `384000` | Maximum accepted PCM sample rate in Hz (`8000..768000`) |
+| `dsd_mode` | `reject` | `reject` (PCM/DoP only), `dop` (lossless Native DSD → DoP 2×Fs), `native` (raw 1-bit DSD) |
+| `max_dsd_multiplier` | auto | Maximum accepted Native DSD multiplier (`0`, `64`, `128`, `256`, `512`) |
+| `buffer_size` | `65536` | SPSC audio ring buffer capacity in bytes (`16384..524288`) |
+| `target_buffer_ms` | `100` | Nominal buffer window in ms (steered around `~65%` by sender PI-PLL) |
+| `reorder_slots` | `32` | Power-of-two UDP ARQ reorder ring slots (`16`, `32`, `64`, `128`) |
+| `prebuffer_packets` | `8` | Initial UDP datagrams prebuffered before starting DMA output |
+| `use_psram` | `true` | Allocate audio & reorder buffers in PSRAM when available |
+| `clock_hold_ms` | `5000` | Zero-DC DAC PLL Clock-Hold retention timeout in ms (`0..60000`) |
+| `enable_mdns` | `true` | Register `_sdmlink._tcp` via ESP-IDF / ESPHome `mdns:` |
+| `enable_ssdp` | `true` | Enable built-in UPnP SSDP discovery responder (`239.255.255.250:1900`) |
+| `on_stream_start` | — | ESPHome automation trigger fired when an SDM-Link stream starts |
+| `on_stream_stop` | — | ESPHome automation trigger fired when an SDM-Link stream stops |
+| `on_xrun` | — | ESPHome automation trigger fired on a hardware buffer underrun (XRUN) |
 
 ---
 
-## Сущности Home Assistant
+## Home Assistant Entities
 
 - **`binary_sensor`** (`platform: sdm_link`): `active`, `clock_hold`, `is_dsd`, `stream_verified`
 - **`sensor`** (`platform: sdm_link`): `sample_rate` (Hz), `buffer_fill` (%), `packets`, `retransmits`, `substituted`, `crc_errors`, `xruns`, `segments`
 - **`text_sensor`** (`platform: sdm_link`): `status`, `stream_name`, `format`, `transport`, `client`, `stream_crc32`
-- **`switch`** (`platform: sdm_link`): `enabled` (блокировка/разрешение приёма потоков SDM-Link)
-- **`button`** (`platform: sdm_link`): `disconnect` (сброс активного клиента), `reset_stats` (обнуление счётчиков XRUN/ARQ)
+- **`switch`** (`platform: sdm_link`): `enabled` (lock/unlock incoming SDM-Link sessions)
+- **`button`** (`platform: sdm_link`): `disconnect` (drop active client), `reset_stats` (clear XRUN & ARQ counters)
 
 ---
 
-## Проверка совместимости и стриминг с `sdm-ctl`
+## Conformance Verification & Streaming with `sdm-ctl`
 
-После прошивки ESP32 вы можете запустить эталонный 7-этапный аудит совместимости RFC (использует 100% беззвучные кадры `0x00`) и отправить поток с вашего Mac / Linux ПК:
+Once your ESP32 is flashed and connected to the network, run the non-intrusive 7-stage RFC conformance verifier (uses silent `0x00` frames) or stream lossless audio from [`sdm-ctl`](https://github.com/1orgar/sdm-ctl):
 
 ```bash
-# Автопоиск ESP32 по SSDP и запуск 7-этапного RFC-верификатора:
+# Auto-discover the ESP32 via UPnP SSDP and run the 7-stage RFC conformance audit:
 sdm-ctl --verify-sdm-link auto
 
-# Или по явному IP-адресу ESP32:
+# Or target an explicit ESP32 IP address:
 sdm-ctl --verify-sdm-link 192.168.1.85:49153
 
-# Бесшовный Gapless-стриминг FLAC / WAV / AIFF / DSF / DFF альбома на ESP32:
+# Stream multiple lossless tracks gaplessly (FLAC / WAV / AIFF / DSF / DFF) to the ESP32:
 sdm-ctl --send-sdm-link 192.168.1.85:49153 --sdm-source "01.flac,02.flac"
 ```
 
-### Локальные host-тесты движка C++ (macOS / Linux без железа ESP32)
+### Local Host C++ Engine & RFC Conformance Tests (macOS / Linux)
 
 ```bash
 make -C tests test
@@ -173,6 +173,14 @@ make -C tests verify SDM_CTL_DIR=/path/to/sdm-ctl
 
 ---
 
-## Лицензия
+## Specification & References
+
+- **IETF Internet-Draft (`draft-sholokhov-sdmlink-00`):** https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/
+- **SDM-Link Specification Portal (`sdm-lab.org`):** https://sdm-lab.org/spec/
+- **Canonical Reference Sender & Linux ALSA Endpoint (`sdm-ctl`):** https://github.com/1orgar/sdm-ctl
+
+---
+
+## License
 
 [MIT](LICENSE)
