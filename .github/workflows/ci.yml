@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rfc-conformance:
+    name: C++17/20 & 7-Stage SDM-Link RFC Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Clone canonical sdm-ctl RFC verifier
+        run: git clone --depth=1 https://github.com/1orgar/sdm-ctl.git /tmp/sdm-ctl
+
+      - name: Run C++17, C++20 & Python bytecode tests
+        run: make -C tests test
+
+      - name: Run 7-stage SDM-Link v1 RFC compliance suite
+        run: make -C tests verify SDM_CTL_DIR=/tmp/sdm-ctl
+
+  esphome-compile:
+    name: ESPHome Firmware (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: esp32-i2s-direct
+            config: tests/esphome/test-esp32-i2s-direct.yaml
+          - target: esp32-s3-dsd-dop
+            config: tests/esphome/test-esp32-s3-dsd-dop.yaml
+          - target: esp32-speaker
+            config: tests/esphome/test-esp32-speaker.yaml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Cache PlatformIO toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ matrix.target }}-v1
+          restore-keys: |
+            pio-${{ runner.os }}-${{ matrix.target }}-
+            pio-${{ runner.os }}-
+
+      - name: Install ESPHome
+        run: pip install --upgrade pip esphome
+
+      - name: Compile ESPHome firmware
+        run: esphome compile ${{ matrix.config }}
+
+      - name: Validate remote GitHub YAML manifests & packages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.target == 'esp32-i2s-direct'
+        run: |
+          printf 'wifi_ssid: "ci-ssid"\nwifi_password: "ci-password"\n' > examples/secrets.yaml
+          esphome config examples/esp32-i2s-dac-direct.yaml > /dev/null
+          esphome config examples/one-line-package.yaml > /dev/null
+          esphome config firmware/esp32-dac.yaml > /dev/null
+          esphome config firmware/esp32-s3-dac.yaml > /dev/null

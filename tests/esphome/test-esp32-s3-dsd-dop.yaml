@@ -1,0 +1,49 @@
+esphome:
+  name: ci-sdm-esp32s3-dsd
+  friendly_name: "CI SDM-Link ESP32-S3 DSD DoP"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+wifi:
+  ssid: "ci-test-ssid"
+  password: "ci-test-password"
+  power_save_mode: none
+
+logger:
+api:
+ota:
+  - platform: esphome
+mdns:
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+    components: [sdm_link]
+
+sdm_link:
+  id: sdm_rx
+  name: "CI S3 DSD DAC"
+  mode: i2s_direct
+  bclk_pin: GPIO15
+  ws_pin: GPIO16
+  dout_pin: GPIO17
+  mclk_pin: GPIO18
+  mute_pin:
+    number: GPIO8
+    inverted: true
+  dsd_pin: GPIO9
+  comm_format: stand_msb
+  max_pcm_rate: 384000
+  dsd_mode: dop
+  max_dsd_multiplier: 128
+  use_psram: true
+  buffer_size: 262144
+  reorder_slots: 64

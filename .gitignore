@@ -1,0 +1,15 @@
+# ESPHome build artifacts
+.esphome/
+*/.esphome/
+build/
+dist/
+examples/secrets.yaml
+secrets.yaml
+__pycache__/
+*.pyc
+.DS_Store
+
+# Host test binaries
+tests/host_compliance_runner
+tests/*.o
+tests/*.dSYM/

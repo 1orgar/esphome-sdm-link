@@ -1,0 +1,38 @@
+# Minimal Reusable ESPHome Remote Package: Direct ESP-IDF I2S Transport Only (Zero Extra HA Entities)
+#
+# packages:
+#   sdm_link: github://1orgar/esphome-sdm-link/packages/sdm_link_i2s_minimal.yaml@main
+
+substitutions:
+  sdm_ref: main
+  sdm_port: "49153"
+  sdm_i2s_port: "0"
+  sdm_bclk_pin: GPIO26
+  sdm_lrclk_pin: GPIO25
+  sdm_dout_pin: GPIO22
+  sdm_max_pcm_rate: "192000"
+  sdm_dsd_mode: reject
+  sdm_buffer_size: "32768"
+  sdm_reorder_slots: "32"
+  sdm_clock_hold_ms: "5000"
+
+external_components:
+  - source: github://1orgar/esphome-sdm-link@${sdm_ref}
+    components: [sdm_link]
+
+sdm_link:
+  id: sdm_rx
+  port: ${sdm_port}
+  mode: i2s_direct
+  i2s_port: ${sdm_i2s_port}
+  bclk_pin: ${sdm_bclk_pin}
+  lrclk_pin: ${sdm_lrclk_pin}
+  dout_pin: ${sdm_dout_pin}
+  use_apll: true
+  max_pcm_rate: ${sdm_max_pcm_rate}
+  dsd_mode: ${sdm_dsd_mode}
+  buffer_size: ${sdm_buffer_size}
+  reorder_slots: ${sdm_reorder_slots}
+  clock_hold_ms: ${sdm_clock_hold_ms}
+  enable_mdns: true
+  enable_ssdp: true

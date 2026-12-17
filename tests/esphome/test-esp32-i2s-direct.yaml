@@ -1,0 +1,115 @@
+esphome:
+  name: ci-sdm-esp32-i2s
+  friendly_name: "CI SDM-Link ESP32 Direct I2S"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: "ci-test-ssid"
+  password: "ci-test-password"
+  power_save_mode: none
+
+logger:
+api:
+ota:
+  - platform: esphome
+mdns:
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+    components: [sdm_link]
+
+sdm_link:
+  id: sdm_rx
+  name: "CI Living Room DAC"
+  port: 49153
+  mode: i2s_direct
+  i2s_port: 0
+  bclk_pin: GPIO26
+  lrclk_pin: GPIO25
+  dout_pin: GPIO22
+  mclk_pin: GPIO0
+  mute_pin:
+    number: GPIO21
+    inverted: true
+  comm_format: stand_i2s
+  slot_bit_width: 32
+  mclk_multiple: 256
+  use_apll: true
+  max_pcm_rate: 192000
+  dsd_mode: reject
+  buffer_size: 32768
+  target_buffer_ms: 90
+  reorder_slots: 32
+  prebuffer_packets: 8
+  clock_hold_ms: 5000
+  enable_mdns: true
+  enable_ssdp: true
+  on_stream_start:
+    - logger.log: "Stream started"
+  on_stream_stop:
+    - logger.log: "Stream stopped"
+  on_xrun:
+    - logger.log: "XRUN detected"
+
+binary_sensor:
+  - platform: sdm_link
+    active:
+      name: "Active"
+    clock_hold:
+      name: "Clock Hold"
+    is_dsd:
+      name: "Is DSD"
+    stream_verified:
+      name: "Verified"
+
+sensor:
+  - platform: sdm_link
+    sample_rate:
+      name: "Sample Rate"
+    buffer_fill:
+      name: "Buffer Fill"
+    packets:
+      name: "Packets"
+    retransmits:
+      name: "Retransmits"
+    substituted:
+      name: "Substituted"
+    crc_errors:
+      name: "CRC Errors"
+    xruns:
+      name: "XRUNs"
+    segments:
+      name: "Segments"
+
+text_sensor:
+  - platform: sdm_link
+    status:
+      name: "Status"
+    stream_name:
+      name: "Stream Name"
+    format:
+      name: "Format"
+    transport:
+      name: "Transport"
+    client:
+      name: "Client"
+    stream_crc32:
+      name: "Stream CRC32"
+
+switch:
+  - platform: sdm_link
+    enabled:
+      name: "Enabled"
+
+button:
+  - platform: sdm_link
+    disconnect:
+      name: "Disconnect"
+    reset_stats:
+      name: "Reset Stats"

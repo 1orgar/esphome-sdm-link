@@ -1,0 +1,132 @@
+name: Release Firmware & ESP-Web-Tools Manifest
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version label (for manual dry-run)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Firmware & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-release-v1
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install ESPHome
+        run: pip install --upgrade pip esphome
+
+      - name: Compile ESP32 & ESP32-S3 adoptable firmwares
+        env:
+          REL_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'main' }}
+        run: |
+          mkdir -p dist
+          esphome -s sdm_ref "${REL_TAG}" compile firmware/esp32-dac.yaml
+          esphome -s sdm_ref "${REL_TAG}" compile firmware/esp32-s3-dac.yaml
+
+          ESP32_DIR="firmware/.esphome/build/sdm-link-dac/.pioenvs/sdm-link-dac"
+          ESP32S3_DIR="firmware/.esphome/build/sdm-link-s3-dac/.pioenvs/sdm-link-s3-dac"
+
+          cp "${ESP32_DIR}/firmware.factory.bin" dist/sdm-link-esp32.factory.bin
+          if [ -f "${ESP32_DIR}/firmware.ota.bin" ]; then
+            cp "${ESP32_DIR}/firmware.ota.bin" dist/sdm-link-esp32.ota.bin
+          else
+            cp "${ESP32_DIR}/firmware.bin" dist/sdm-link-esp32.ota.bin
+          fi
+
+          cp "${ESP32S3_DIR}/firmware.factory.bin" dist/sdm-link-esp32-s3.factory.bin
+          if [ -f "${ESP32S3_DIR}/firmware.ota.bin" ]; then
+            cp "${ESP32S3_DIR}/firmware.ota.bin" dist/sdm-link-esp32-s3.ota.bin
+          else
+            cp "${ESP32S3_DIR}/firmware.bin" dist/sdm-link-esp32-s3.ota.bin
+          fi
+
+      - name: Generate ESP-Web-Tools & ESPHome OTA manifest.json
+        env:
+          REL_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.1.0' }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          tag = os.environ["REL_TAG"]
+          version = tag.lstrip("v")
+          repo = os.environ["REPO"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def md5sum(path):
+              return hashlib.md5(open(path, "rb").read()).hexdigest()
+
+          manifest = {
+              "name": "SDM-Link v1 Audio Transport (ESPHome)",
+              "version": version,
+              "home_assistant_domain": "esphome",
+              "new_install_prompt_erase": True,
+              "builds": [
+                  {
+                      "chipFamily": "ESP32",
+                      "parts": [{"path": f"{base_url}/sdm-link-esp32.factory.bin", "offset": 0}],
+                      "ota": {
+                          "md5": md5sum("dist/sdm-link-esp32.ota.bin"),
+                          "path": f"{base_url}/sdm-link-esp32.ota.bin",
+                          "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                          "summary": f"SDM-Link v1 ESP32 Direct I2S Transport ({tag})",
+                      },
+                  },
+                  {
+                      "chipFamily": "ESP32-S3",
+                      "parts": [{"path": f"{base_url}/sdm-link-esp32-s3.factory.bin", "offset": 0}],
+                      "ota": {
+                          "md5": md5sum("dist/sdm-link-esp32-s3.ota.bin"),
+                          "path": f"{base_url}/sdm-link-esp32-s3.ota.bin",
+                          "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                          "summary": f"SDM-Link v1 ESP32-S3 Hi-Res / DoP DSD Transport ({tag})",
+                      },
+                  },
+              ],
+          }
+          with open("dist/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+          cat dist/manifest.json
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdm-link-esphome-firmware
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/manifest.json
+            dist/sdm-link-esp32.factory.bin
+            dist/sdm-link-esp32.ota.bin
+            dist/sdm-link-esp32-s3.factory.bin
+            dist/sdm-link-esp32-s3.ota.bin

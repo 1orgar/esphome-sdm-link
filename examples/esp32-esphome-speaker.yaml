@@ -1,0 +1,70 @@
+esphome:
+  name: sdm-speaker-mixer
+  friendly_name: "SDM-Link Smart Speaker"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+
+logger:
+  level: INFO
+
+api:
+ota:
+  - platform: esphome
+
+mdns:
+
+external_components:
+  - source: github://1orgar/esphome-sdm-link@main
+    components: [sdm_link]
+
+# Standard ESPHome I2S bus + mixer speaker (allows sharing DAC with Home Assistant TTS!)
+i2s_audio:
+  - id: i2s_bus
+    i2s_bclk_pin: GPIO26
+    i2s_lrclk_pin: GPIO25
+
+speaker:
+  - platform: i2s_audio
+    id: hw_dac_speaker
+    i2s_audio_id: i2s_bus
+    dac_type: external
+    i2s_dout_pin: GPIO22
+    channel: stereo
+    sample_rate: 48000
+    bits_per_sample: 32bit
+
+  - platform: mixer
+    id: audio_mixer
+    output_speaker: hw_dac_speaker
+    source_speakers:
+      - id: sdm_mixer_input
+      - id: tts_mixer_input
+
+  - platform: resampler
+    id: sdm_resampler_speaker
+    output_speaker: sdm_mixer_input
+
+# Feed SDM-Link v1 PCM streams into ESPHome's speaker/resampler/mixer pipeline
+sdm_link:
+  id: sdm_rx
+  name: "Smart Speaker SDM-Link"
+  mode: speaker
+  speaker: sdm_resampler_speaker
+  max_pcm_rate: 96000
+  buffer_size: 65536
+  reorder_slots: 32
+
+text_sensor:
+  - platform: sdm_link
+    status:
+      name: "SDM-Link Status"
+    stream_name:
+      name: "SDM-Link Stream"

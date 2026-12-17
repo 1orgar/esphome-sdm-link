@@ -1,0 +1,29 @@
+substitutions:
+  sdm_bclk_pin: GPIO26
+  sdm_lrclk_pin: GPIO25
+  sdm_dout_pin: GPIO22
+  sdm_max_pcm_rate: "192000"
+
+esphome:
+  name: my-sdm-dac
+  friendly_name: "My SDM-Link DAC"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+
+logger:
+api:
+ota:
+  - platform: esphome
+mdns:
+
+# Import SDM-Link v1 external component + all Home Assistant entities in 1 line:
+packages:
+  sdm_link: github://1orgar/esphome-sdm-link/packages/sdm_link_i2s.yaml@main

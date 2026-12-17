@@ -1,0 +1,448 @@
+#pragma once
+
+#if __has_include("esphome/core/defines.h")
+#include "esphome/core/defines.h"
+#endif
+
+#include "sdm_link_protocol.h"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <type_traits>
+#include <utility>
+
+#ifdef USE_ESP32
+#include <driver/i2s_std.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
+#if defined(USE_ESP32) && defined(USE_SDM_LINK_SPEAKER)
+#if __has_include("esphome/components/audio/audio.h")
+#include "esphome/components/audio/audio.h"
+#define USE_SDM_LINK_AUDIO_STREAM_INFO 1
+#endif
+#include "esphome/components/speaker/speaker.h"
+#endif
+
+namespace esphome {
+namespace sdm_link {
+
+enum class I2SCommFormat : uint8_t {
+  STAND_I2S = 0,        // Standard Philips I2S (1-bit WS delay)
+  STAND_MSB = 1,        // MSB / Left-Justified
+  STAND_PCM_SHORT = 2,  // PCM ShortSync
+};
+
+// ============================================================================
+// Portable Bit-Exact Wire -> Stereo I2S Unpackers & Zero-DC Silence Generators
+// Tested on POSIX host and executed on Core 1 I2S DMA Writer Task on ESP32.
+// ============================================================================
+
+// Unpacks `num_frames` of wire-format audio (`src`) into stereo I2S DMA output (`dst`).
+// - When `pack_native_dsd_to_dop == true` and wire_fmt is DSD_U32_BE/LE:
+//   1 wire stereo frame (8 B @ Fs) -> 2 stereo S32_LE DoP frames (16 B @ 2*Fs), toggling `dop_phase`.
+// - When `slot_bits == 32`: outputs stereo 32-bit LE frames (8 B/frame).
+// - When `slot_bits == 16` (only valid for WIRE_FMT_S16_LE): outputs stereo 16-bit LE frames (4 B/frame).
+// Returns total output bytes written to `dst`.
+inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, uint16_t wire_fmt, uint16_t channels,
+                                        uint8_t slot_bits, bool pack_native_dsd_to_dop, bool &dop_phase, uint8_t *dst) {
+  if (num_frames == 0 || src == nullptr || dst == nullptr)
+    return 0;
+
+  if (pack_native_dsd_to_dop && (wire_fmt == WIRE_FMT_DSD_U32_BE || wire_fmt == WIRE_FMT_DSD_U32_LE)) {
+    // Each channel has 4 DSD bytes (32 1-bit samples) per SDM-Link frame -> 2 DoP frames (16 bits/ch each)
+    uint8_t *out = dst;
+    const size_t ch_stride = (channels >= 2) ? 4 : 0;
+    const size_t frame_stride = 4 * static_cast<size_t>(channels);
+
+    for (size_t f = 0; f < num_frames; ++f) {
+      const uint8_t *in_l = src + f * frame_stride;
+      const uint8_t *in_r = in_l + ch_stride;
+
+      uint8_t l0, l1, l2, l3, r0, r1, r2, r3;
+      if (wire_fmt == WIRE_FMT_DSD_U32_BE) {
+        l0 = in_l[0];
+        l1 = in_l[1];
+        l2 = in_l[2];
+        l3 = in_l[3];
+        r0 = in_r[0];
+        r1 = in_r[1];
+        r2 = in_r[2];
+        r3 = in_r[3];
+      } else {
+        // DSD_U32_LE: temporal earliest byte B0 is at offset +3, latest B3 at +0
+        l0 = in_l[3];
+        l1 = in_l[2];
+        l2 = in_l[1];
+        l3 = in_l[0];
+        r0 = in_r[3];
+        r1 = in_r[2];
+        r2 = in_r[1];
+        r3 = in_r[0];
+      }
+
+      // DoP Frame A (earliest 16 DSD bits)
+      const uint8_t m0 = dop_phase ? 0xFAu : 0x05u;
+      dop_phase = !dop_phase;
+      out[0] = 0x00;
+      out[1] = l1;
+      out[2] = l0;
+      out[3] = m0;
+      out[4] = 0x00;
+      out[5] = r1;
+      out[6] = r0;
+      out[7] = m0;
+
+      // DoP Frame B (next 16 DSD bits)
+      const uint8_t m1 = dop_phase ? 0xFAu : 0x05u;
+      dop_phase = !dop_phase;
+      out[8] = 0x00;
+      out[9] = l3;
+      out[10] = l2;
+      out[11] = m1;
+      out[12] = 0x00;
+      out[13] = r3;
+      out[14] = r2;
+      out[15] = m1;
+      out += 16;
+    }
+    return num_frames * 16;
+  }
+
+  if (slot_bits == 16 && wire_fmt == WIRE_FMT_S16_LE) {
+    if (channels == 2) {
+      const size_t bytes = num_frames * 4;
+      std::memcpy(dst, src, bytes);
+      return bytes;
+    }
+    // Mono S16_LE -> Stereo S16_LE
+    uint8_t *out = dst;
+    for (size_t f = 0; f < num_frames; ++f) {
+      const uint8_t b0 = src[f * 2];
+      const uint8_t b1 = src[f * 2 + 1];
+      out[0] = b0;
+      out[1] = b1;
+      out[2] = b0;
+      out[3] = b1;
+      out += 4;
+    }
+    return num_frames * 4;
+  }
+
+  // 32-bit stereo I2S output slots (8 bytes per stereo frame)
+  switch (wire_fmt) {
+    case WIRE_FMT_S32_LE:
+    case WIRE_FMT_DSD_U32_LE: {
+      if (channels == 2) {
+        const size_t bytes = num_frames * 8;
+        std::memcpy(dst, src, bytes);
+        return bytes;
+      }
+      uint8_t *out = dst;
+      const size_t stride = 4 * static_cast<size_t>(channels);
+      for (size_t f = 0; f < num_frames; ++f) {
+        const uint8_t *s = src + f * stride;
+        std::memcpy(out, s, 4);
+        std::memcpy(out + 4, (channels >= 2) ? (s + 4) : s, 4);
+        out += 8;
+      }
+      return num_frames * 8;
+    }
+
+    case WIRE_FMT_DSD_U32_BE: {
+      // ESP32 I2S shifts out bit 31 (byte[3] MSB in LE RAM) first in time.
+      // Swap [B0, B1, B2, B3] -> [B3, B2, B1, B0] so B0 bit 7 shifts out earliest per SACD/DSDIFF spec!
+      uint8_t *out = dst;
+      const size_t stride = 4 * static_cast<size_t>(channels);
+      for (size_t f = 0; f < num_frames; ++f) {
+        const uint8_t *l = src + f * stride;
+        const uint8_t *r = (channels >= 2) ? (l + 4) : l;
+        out[0] = l[3];
+        out[1] = l[2];
+        out[2] = l[1];
+        out[3] = l[0];
+        out[4] = r[3];
+        out[5] = r[2];
+        out[6] = r[1];
+        out[7] = r[0];
+        out += 8;
+      }
+      return num_frames * 8;
+    }
+
+    case WIRE_FMT_S24_3LE: {
+      // Lossless MSB-aligned 24->32 expansion: [b0, b1, b2] -> [0x00, b0, b1, b2]
+      uint8_t *out = dst;
+      const size_t stride = 3 * static_cast<size_t>(channels);
+      for (size_t f = 0; f < num_frames; ++f) {
+        const uint8_t *l = src + f * stride;
+        const uint8_t *r = (channels >= 2) ? (l + 3) : l;
+        out[0] = 0x00;
+        out[1] = l[0];
+        out[2] = l[1];
+        out[3] = l[2];
+        out[4] = 0x00;
+        out[5] = r[0];
+        out[6] = r[1];
+        out[7] = r[2];
+        out += 8;
+      }
+      return num_frames * 8;
+    }
+
+    case WIRE_FMT_S16_LE: {
+      // Lossless MSB-aligned 16->32 expansion: [b0, b1] -> [0x00, 0x00, b0, b1]
+      uint8_t *out = dst;
+      const size_t stride = 2 * static_cast<size_t>(channels);
+      for (size_t f = 0; f < num_frames; ++f) {
+        const uint8_t *l = src + f * stride;
+        const uint8_t *r = (channels >= 2) ? (l + 2) : l;
+        out[0] = 0x00;
+        out[1] = 0x00;
+        out[2] = l[0];
+        out[3] = l[1];
+        out[4] = 0x00;
+        out[5] = 0x00;
+        out[6] = r[0];
+        out[7] = r[1];
+        out += 8;
+      }
+      return num_frames * 8;
+    }
+
+    default:
+      return 0;
+  }
+}
+
+// Generates `num_hw_frames` of clickless zero-DC hardware I2S silence:
+// - Native DSD: balanced 0x69 (01101001b)
+// - DoP (S32_LE): alternating 0x05696900 / 0xFA696900
+// - PCM: 0x00
+inline size_t fill_i2s_zero_dc_silence(uint8_t *dst, size_t num_hw_frames, uint8_t slot_bits, bool is_native_dsd,
+                                       bool is_dop, bool &dop_phase) {
+  const size_t frame_bytes = (slot_bits == 16) ? 4 : 8;
+  const size_t total_bytes = num_hw_frames * frame_bytes;
+  if (is_dop && slot_bits == 32) {
+    uint8_t *out = dst;
+    for (size_t f = 0; f < num_hw_frames; ++f) {
+      const uint8_t marker = dop_phase ? 0xFAu : 0x05u;
+      dop_phase = !dop_phase;
+      out[0] = 0x00;
+      out[1] = 0x69;
+      out[2] = 0x69;
+      out[3] = marker;
+      out[4] = 0x00;
+      out[5] = 0x69;
+      out[6] = 0x69;
+      out[7] = marker;
+      out += 8;
+    }
+    return total_bytes;
+  }
+  std::memset(dst, is_native_dsd ? 0x69 : 0x00, total_bytes);
+  return total_bytes;
+}
+
+#ifdef USE_ESP32
+
+// ============================================================================
+// Backend 1: Direct ESP-IDF 5.x I2S Standard DMA Sink (`driver/i2s_std.h`)
+// Supports dynamic multi-rate hot-switching ("SDMR"), APLL, MCLK, zero-DC
+// Clock-Hold ("SDMH"), Native DSD / DoP, and DMA-commit StreamCRC32 ("SDMV").
+// ============================================================================
+struct DirectI2SConfig {
+  int i2s_port{0};
+  int bclk_pin{-1};
+  int lrclk_pin{-1};
+  int dout_pin{-1};
+  int mclk_pin{-1};  // -1 if unused
+  I2SCommFormat comm_format{I2SCommFormat::STAND_I2S};
+  uint8_t slot_bit_width{32};     // 32 (default) or 16
+  uint16_t mclk_multiple{256};    // 128, 256, 384, 512
+  bool use_apll{true};
+  uint32_t dma_desc_num{8};
+  uint32_t dma_frame_num{256};
+  size_t ring_buffer_bytes{65536};
+  uint32_t target_buffer_ms{100};
+  bool prefer_psram{true};
+  uint32_t max_pcm_rate{384000};
+  uint16_t max_dsd_multiplier{0};
+  DSDMode dsd_mode{DSDMode::REJECT};
+  uint32_t tail_clock_hold_ms{kDefaultClockHoldMs};
+
+  std::function<void(bool muted)> on_mute_changed{};
+  std::function<void(bool native_dsd)> on_dsd_changed{};
+};
+
+class DirectI2SAudioSink final : public AudioSink {
+ public:
+  DirectI2SAudioSink() = default;
+  ~DirectI2SAudioSink() override;
+
+  bool init(const DirectI2SConfig &cfg);
+  void shutdown();
+
+  bool ring_using_psram() const { return this->ring_.using_psram(); }
+  size_t ring_capacity() const { return this->ring_.capacity(); }
+
+  // AudioSink implementation
+  bool supports(const StreamConfig &cfg) const override;
+  bool configure_stream(const StreamConfig &cfg, bool &out_gapless) override;
+  void reset_segment_crc() override;
+  size_t write_frames(const uint8_t *data, size_t len) override;
+  void set_clock_hold(bool active) override;
+  void drain_queued(uint32_t timeout_ms) override;
+  void stop_stream(bool abort_immediately) override;
+  uint16_t buffer_fill_permille(bool &out_xrun_since_last) override;
+  bool verify_and_reset_stream_crc(uint32_t expected_crc, uint64_t expected_bytes, uint64_t substituted,
+                                   uint32_t timeout_ms, uint32_t &out_dma_crc) override;
+  uint64_t total_xruns() const override { return this->total_xruns_.load(std::memory_order_relaxed); }
+  void reset_xruns() override {
+    this->total_xruns_.store(0, std::memory_order_relaxed);
+    this->xrun_latched_.store(false, std::memory_order_relaxed);
+  }
+
+ private:
+  static void writer_task_entry(void *arg);
+  void writer_task_loop();
+  bool open_or_reconfig_i2s_locked(uint32_t hw_rate, uint8_t hw_slot_bits);
+  void close_i2s_locked();
+
+  DirectI2SConfig cfg_{};
+  SPSCAudioRing ring_;
+
+  i2s_chan_handle_t tx_chan_{nullptr};
+  bool chan_initialized_{false};
+  bool chan_enabled_{false};
+  uint32_t current_hw_rate_{0};
+  uint8_t current_hw_bits_{0};
+
+  TaskHandle_t writer_task_{nullptr};
+  std::atomic<bool> task_running_{false};
+
+  // Protects hardware channel reconfiguration & active stream unpacker parameters
+  mutable std::mutex hw_mu_;
+  StreamConfig stream_cfg_{};
+  bool stream_active_{false};
+  bool pack_to_dop_{false};
+  bool hw_is_native_dsd_{false};
+  bool hw_is_dop_{false};
+  bool dop_phase_{false};
+  size_t wire_frame_bytes_{8};
+  size_t effective_target_bytes_{32768};
+  uint64_t tail_hold_until_us_{0};
+
+  std::atomic<bool> explicit_clock_hold_{false};
+  std::atomic<bool> had_audio_in_segment_{false};
+  std::atomic<bool> xrun_latched_{false};
+  std::atomic<uint64_t> total_xruns_{0};
+
+  mutable std::mutex crc_mu_;
+  uint32_t dma_crc32_{0};
+  uint64_t dma_committed_bytes_{0};
+
+  // Scratch buffers used exclusively by writer_task_loop() (off stack)
+  static constexpr size_t kBatchFrames = 192;
+  uint8_t wire_batch_buf_[kBatchFrames * 8]{};
+  uint8_t i2s_out_buf_[kBatchFrames * 16]{};  // Up to 2x expansion for Native DSD -> DoP
+};
+
+#ifdef USE_SDM_LINK_SPEAKER
+
+// ============================================================================
+// Backend 2: ESPHome `speaker::Speaker` Pipeline Adapter (`mode: speaker`)
+// ============================================================================
+namespace detail {
+
+template<typename S>
+auto speaker_play_compat(S *spk, const uint8_t *data, size_t len, int) -> decltype(spk->play(data, len)) {
+  return spk->play(data, len);
+}
+
+template<typename S>
+auto speaker_play_compat(S *spk, const uint8_t *data, size_t len, long) -> decltype(spk->play(data, len, 0)) {
+  return spk->play(data, len, 0);
+}
+
+#ifdef USE_SDM_LINK_AUDIO_STREAM_INFO
+template<typename S>
+auto speaker_set_info_compat(S *spk, uint8_t bits, uint8_t ch, uint32_t rate, int)
+    -> decltype(spk->set_audio_stream_info(audio::AudioStreamInfo(bits, ch, rate)), void()) {
+  spk->set_audio_stream_info(audio::AudioStreamInfo(bits, ch, rate));
+}
+#endif
+
+template<typename S>
+void speaker_set_info_compat(S * /*spk*/, uint8_t /*bits*/, uint8_t /*ch*/, uint32_t /*rate*/, long) {}
+
+}  // namespace detail
+
+class ESPHomeSpeakerAudioSink final : public AudioSink {
+ public:
+  ESPHomeSpeakerAudioSink() = default;
+  ~ESPHomeSpeakerAudioSink() override;
+
+  bool init(speaker::Speaker *spk, size_t ring_bytes, uint32_t target_buffer_ms, bool prefer_psram,
+            uint32_t max_pcm_rate);
+  void shutdown();
+
+  bool ring_using_psram() const { return this->ring_.using_psram(); }
+  size_t ring_capacity() const { return this->ring_.capacity(); }
+
+  bool supports(const StreamConfig &cfg) const override;
+  bool configure_stream(const StreamConfig &cfg, bool &out_gapless) override;
+  void reset_segment_crc() override;
+  size_t write_frames(const uint8_t *data, size_t len) override;
+  void set_clock_hold(bool active) override;
+  void drain_queued(uint32_t timeout_ms) override;
+  void stop_stream(bool abort_immediately) override;
+  uint16_t buffer_fill_permille(bool &out_xrun_since_last) override;
+  bool verify_and_reset_stream_crc(uint32_t expected_crc, uint64_t expected_bytes, uint64_t substituted,
+                                   uint32_t timeout_ms, uint32_t &out_dma_crc) override;
+  uint64_t total_xruns() const override { return this->total_xruns_.load(std::memory_order_relaxed); }
+  void reset_xruns() override {
+    this->total_xruns_.store(0, std::memory_order_relaxed);
+    this->xrun_latched_.store(false, std::memory_order_relaxed);
+  }
+
+ private:
+  static void feeder_task_entry(void *arg);
+  void feeder_task_loop();
+
+  speaker::Speaker *speaker_{nullptr};
+  SPSCAudioRing ring_;
+  TaskHandle_t feeder_task_{nullptr};
+  std::atomic<bool> task_running_{false};
+
+  mutable std::mutex mu_;
+  StreamConfig stream_cfg_{};
+  bool active_{false};
+  uint32_t max_pcm_rate_{192000};
+  uint32_t target_buffer_ms_{100};
+  size_t wire_frame_bytes_{8};
+  size_t effective_target_bytes_{32768};
+
+  std::atomic<bool> explicit_clock_hold_{false};
+  std::atomic<bool> xrun_latched_{false};
+  std::atomic<uint64_t> total_xruns_{0};
+
+  mutable std::mutex crc_mu_;
+  uint32_t dma_crc32_{0};
+  uint64_t dma_committed_bytes_{0};
+
+  uint8_t feed_buf_[1536]{};
+  size_t pending_len_{0};
+  size_t pending_off_{0};
+};
+
+#endif  // USE_SDM_LINK_SPEAKER
+#endif  // USE_ESP32
+
+}  // namespace sdm_link
+}  // namespace esphome

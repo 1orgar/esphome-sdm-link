@@ -1,0 +1,48 @@
+substitutions:
+  name: sdm-link-s3-dac
+  friendly_name: "SDM-Link S3 DSD Transport"
+  sdm_bclk_pin: GPIO15
+  sdm_lrclk_pin: GPIO16
+  sdm_dout_pin: GPIO17
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: true
+  project:
+    name: sdm_lab.sdm_link_esp32s3
+    version: "0.1.0"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+dashboard_import:
+  package_import_url: github://1orgar/esphome-sdm-link/firmware/esp32-s3-dac.yaml@main
+  import_full_config: true
+
+wifi:
+  ap: {}
+  power_save_mode: none
+
+captive_portal:
+
+improv_serial:
+
+logger:
+  level: INFO
+
+api:
+
+ota:
+  - platform: esphome
+
+mdns:
+
+packages:
+  sdm_link: github://1orgar/esphome-sdm-link/packages/sdm_link_s3_dsd_dop.yaml@main
