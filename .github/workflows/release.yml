@@ -27,13 +27,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache PlatformIO toolchains
+      - name: Cache ESPHome & PlatformIO toolchains
         uses: actions/cache@v6
         with:
-          path: ~/.platformio
-          key: pio-${{ runner.os }}-release-v1
+          path: |
+            ~/.platformio
+            ~/.cache/esphome
+          key: esphome-toolchains-${{ runner.os }}-release-v2
           restore-keys: |
-            pio-${{ runner.os }}-
+            esphome-toolchains-${{ runner.os }}-
 
       - name: Install ESPHome
         run: pip install --upgrade pip esphome

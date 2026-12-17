@@ -1,10 +1,11 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation, pins
+from esphome.components import esp32
 from esphome.const import CONF_ID, CONF_MODE, CONF_NAME, CONF_PORT
 
 CODEOWNERS = ["@1orgar"]
-DEPENDENCIES = ["network"]
+DEPENDENCIES = ["esp32", "network"]
 MULTI_CONF = False
 
 DOMAIN = "sdm_link"
@@ -188,6 +189,10 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    if hasattr(esp32, "include_builtin_idf_component"):
+        esp32.include_builtin_idf_component("esp_driver_i2s")
+    esp32.add_idf_sdkconfig_option("CONFIG_I2S_ISR_IRAM_SAFE", True)
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 
