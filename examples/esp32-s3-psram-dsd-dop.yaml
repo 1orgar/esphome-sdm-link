@@ -66,10 +66,11 @@ sdm_link:
   max_pcm_rate: 384000
   dsd_mode: dop             # Losslessly packs Native DSD64/DSD128 into DoP (0x05/0xFA) over I2S
   max_dsd_multiplier: 128
+  framing_primer: true      # Base-rate 44.1/48k S32_LE primer for >=352.8k NOS & DSD/DoP transitions
   use_psram: true
-  buffer_size: 262144       # 256 KB in PSRAM (leaves internal DRAM completely free)
+  buffer_size: 524288       # 512 KB in PSRAM (absorbs bursty DSP / AMR convolution blocks cleanly)
   target_buffer_ms: 110
-  reorder_slots: 64
+  reorder_slots: 256        # 256-slot UDP Selective NACK ARQ ring in PSRAM
   prebuffer_packets: 8
   clock_hold_ms: 5000
   on_stream_start:

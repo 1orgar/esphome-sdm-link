@@ -12,7 +12,8 @@ namespace esphome {
 namespace sdm_link {
 
 // ============================================================================
-// SDM-Link v1 (draft-sholokhov-sdmlink-00) Wire Constants
+// SDM-Link v1 (draft-sholokhov-sdmlink-00 / IANA "sdmlink" tcp+udp) Constants
+// Synced with canonical reference implementation sdm-ctl v0.8.7
 // ============================================================================
 
 static constexpr char kMagicSession[4] = {'S', 'D', 'M', 'L'};
@@ -69,7 +70,8 @@ static constexpr size_t kDefaultUDPPayload = 1344;
 static constexpr size_t kMaxUDPPayload = 1440;
 static constexpr size_t kMaxUDPDatagram = kUDPHeaderBytes + kMaxUDPPayload;
 static constexpr size_t kMaxStreamNameLen = 512;
-static constexpr size_t kMaxTCPChunkBytes = 32768;
+static constexpr size_t kMaxTCPChunkBytes = 65536;
+static constexpr size_t kPopBatchBufferBytes = 16384;  // Coalesce up to 12 UDP datagrams per SPSC write
 
 // DSD handling policy on receiver
 enum class DSDMode : uint8_t {
@@ -198,6 +200,8 @@ class SPSCAudioRing {
 
 // ============================================================================
 // Zero-Allocation O(1) Sequence Reorder & Selective NACK ARQ Ring
+// Supports PopBatch coalescing and zero-DC Native DSD (0x69) / DoP (0x05/0xFA)
+// packet-loss concealment (sdm-ctl v0.8.7 parity).
 // ============================================================================
 class UDPReorderRing {
  public:
@@ -209,6 +213,7 @@ class UDPReorderRing {
 
   bool init(size_t num_slots = 32, size_t prebuffer_packets = 8, bool prefer_psram = true);
   void reset(bool is_dsd, size_t default_chunk_bytes);
+  void reset_for_stream(bool is_dsd, bool is_dop, uint16_t channels, size_t default_chunk_bytes);
 
   void push(uint32_t seq, uint16_t flags, const uint8_t *payload, size_t len, uint64_t now_us);
   void mark_eos();
@@ -220,7 +225,19 @@ class UDPReorderRing {
     bool done{false};
   };
 
+  struct NackProbe {
+    uint32_t nack_seq{0};
+    uint16_t nack_count{0};
+  };
+
+  // Pop a single contiguous audio datagram into dst (len >= kMaxUDPPayload).
   PopResult pop(uint8_t *dst, size_t dst_cap, uint64_t now_us);
+
+  // Coalesce as many contiguous ready datagrams as fit into dst_cap in one pass.
+  PopResult pop_batch(uint8_t *dst, size_t dst_cap, uint64_t now_us);
+
+  // Check for sequence gaps and issue Selective NACKs even when downstream audio ring is temporarily full.
+  NackProbe peek_nack(uint64_t now_us);
 
   uint32_t last_played_seq() const { return this->next_seq_ > 0 ? (this->next_seq_ - 1) : 0; }
   uint64_t retransmitted() const { return this->retransmitted_; }
@@ -253,6 +270,8 @@ class UDPReorderRing {
   size_t buffered_{0};
   size_t last_pkt_size_{kDefaultUDPPayload};
   bool is_dsd_{false};
+  bool is_dop_{false};
+  uint16_t channels_{2};
 
   uint32_t last_nack_seq_{0};
   uint64_t last_nack_us_{0};
@@ -293,12 +312,18 @@ class AudioSink {
   // Reset per-segment E2E DMA CRC-32 accumulator at start of a new segment / after "SDMV".
   virtual void reset_segment_crc() = 0;
 
+  // Return currently writable frame-aligned byte space in the audio sink buffer (non-blocking).
+  virtual size_t writable_bytes() const = 0;
+
   // Push frame-aligned wire-format audio payload into the audio sink buffer.
   // Returns number of bytes accepted (0..len).
   virtual size_t write_frames(const uint8_t *data, size_t len) = 0;
 
   // Toggle explicit Clock-Hold zero-DC silence injection ("SDMH").
   virtual void set_clock_hold(bool active) = 0;
+
+  // Immediately discard unread queued audio bytes (used on live same-track "SDMR" DSP rate/mode switch).
+  virtual void discard_queued() = 0;
 
   // Wait up to timeout_ms for queued audio bytes in the jitter buffer to be committed to DMA.
   virtual void drain_queued(uint32_t timeout_ms) = 0;
@@ -409,7 +434,8 @@ class SDMLinkServer {
   uint16_t alloc_session_id();
   void accept_pending_client();
   void close_active_session(bool abort_sink);
-  bool begin_segment(const SessionHeader &hdr, bool is_reconfig);
+  bool begin_segment(const SessionHeader &hdr, bool is_reconfig, bool same_track_switch = false);
+  uint16_t compute_smoothed_fill_permille(bool &out_xrun);
 
   // Socket I/O helpers (single-thread owned)
   bool read_exact(int fd, uint8_t *dst, size_t len, uint32_t timeout_ms);
@@ -448,11 +474,13 @@ class SDMLinkServer {
 
   SessionState state_{SessionState::IDLE};
   StreamConfig active_stream_{};
+  std::string active_stream_name_;
   bool sink_open_{false};
   bool check_crc_{false};
   bool want_stream_crc_{false};
   uint16_t active_session_id_{0};
   uint16_t next_session_id_{0};
+  float smoothed_fill_permille_{-1.0f};
 
   bool clock_hold_active_{false};
   uint64_t clock_hold_until_us_{0};
@@ -465,10 +493,11 @@ class SDMLinkServer {
 
   // Pre-allocated scratch buffers (0 heap allocations in hot loop; off task stack)
   uint8_t udp_rx_buf_[kMaxUDPDatagram + 16]{};
-  uint8_t pop_chunk_buf_[kMaxUDPPayload]{};
+  uint8_t pop_batch_buf_[kPopBatchBufferBytes]{};
   uint8_t tcp_chunk_buf_[kMaxTCPChunkBytes]{};
   size_t tcp_pending_bytes_{0};
   size_t tcp_pending_offset_{0};
+  uint32_t tcp_pending_seq_{0};
 
   mutable std::mutex telemetry_mu_;
   std::string local_ip_;

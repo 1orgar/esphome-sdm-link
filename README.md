@@ -3,7 +3,7 @@
 [![CI](https://github.com/1orgar/esphome-sdm-link/actions/workflows/ci.yml/badge.svg)](https://github.com/1orgar/esphome-sdm-link/actions/workflows/ci.yml)
 [![Release Firmware](https://github.com/1orgar/esphome-sdm-link/actions/workflows/release.yml/badge.svg)](https://github.com/1orgar/esphome-sdm-link/actions/workflows/release.yml)
 
-Native bit-perfect **[`SDM-Link v1`](https://sdm-lab.org/spec/)** ([IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/)) isochronous network audio receiver external component for **ESP32 / ESP32-S3 / ESP32-P4 / ESP32-C6** microcontrollers running **ESPHome** (ESP-IDF ≥ 5.0).
+Native bit-perfect **[`SDM-Link v1`](https://sdm-lab.org/spec/)** ([IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/), official IANA service **`sdmlink`** `tcp`/`udp` `[IANA #1499563]`) isochronous network audio receiver external component for **ESP32 / ESP32-S3 / ESP32-P4 / ESP32-C6** microcontrollers running **ESPHome** (ESP-IDF ≥ 5.0, synced with **`sdm-ctl v0.8.7`**).
 
 Turns an ESP32 board paired with an external I²S DAC (`PCM5102A`, `ES9038Q2M`, `AK4493`, `CS43131`, `MAX98357A`, etc.) into a low-noise, DAC-asynchronous network audio endpoint with native **Home Assistant** telemetry and controls — passing all **7 / 7 RFC conformance checks** (`sdm-ctl --verify-sdm-link`).
 
@@ -12,10 +12,10 @@ Turns an ESP32 board paired with an external I²S DAC (`PCM5102A`, `ES9038Q2M`, 
 ## Key Features
 
 - **Full `SDM-Link v1` Wire Protocol Stack (`:49153/tcp+udp`)**
-  - **Mode A (`FlagUDPIso = 0x08`)** — MTU-locked `1360 B` isochronous UDP datagrams (`16 B` `"SU"` header + `1344 B` frame-aligned payload), **DSCP `EF (0xB8)`** socket QoS, zero-allocation O(1) sequence reorder ring, instant selective **`AckNACK` ARQ** packet-loss recovery, and **`20 Hz SACK` (`BufferFillPermille`)** buffer telemetry driving the sender's smooth PI-PLL pacer against the DAC's local crystal oscillator.
+  - **Mode A (`FlagUDPIso = 0x08`)** — MTU-locked `1360 B` isochronous UDP datagrams (`16 B` `"SU"` header + `1344 B` frame-aligned payload), **DSCP `EF (0xB8)`** socket QoS, zero-allocation O(1) sequence reorder ring with coalesced **`PopBatch`** draining, instant selective **`AckNACK` ARQ** packet-loss recovery (with phase-preserving `0x05/0xFA` zero-DC DoP & `0x69` Native DSD concealment), and EMA-smoothed **`20 Hz SACK` (`BufferFillPermille`)** buffer telemetry driving the sender's `600‰`-centered PI-PLL pacer against the DAC's local crystal oscillator.
   - **Mode B (`FlagUDPIso = 0x00`)** — synchronous Pure TCP fallback over the persistent control connection.
-  - **In-Band `"SDMR"` (`True Gapless` & `Multi-Rate Hot-Switch`)** — seamless track transitions without interrupting I²S `BCLK`/`LRCLK`/`MCLK` (`AckGapless = 0x0020`), plus dynamic on-the-fly sample-rate switching inside a single TCP/UDP session.
-  - **Zero-DC Clock-Hold `"SDMH"`** — keeps the external DAC PLL locked across pauses and track boundaries using clickless zero-DC silence (`0x00` PCM, balanced `0x69` Native DSD, alternating `0x05696900` / `0xFA696900` DoP).
+  - **In-Band `"SDMR"` (`True Gapless`, `Multi-Rate Hot-Switch` & `Fast Same-Track DSP Switch`)** — seamless track transitions without interrupting I²S `BCLK`/`LRCLK`/`MCLK` (`AckGapless = 0x0020`), dynamic on-the-fly sample-rate switching, and `< 5 ms` instant stale-buffer abort when live DSP oversampling/format parameters change mid-track on the same `StreamName` (e.g., **AMR** / HQ NOS live filter switching).
+  - **Zero-DC Clock-Hold `"SDMH"` & Base-Rate I²S Framing Primer** — keeps the external DAC PLL locked across pauses and track boundaries using even-frame-aligned clickless zero-DC silence (`0x00` PCM, balanced `0x69` Native DSD, alternating `0x05696900` / `0xFA696900` DoP), paired with an automatic `20 ms` base-rate (`44.1 / 48.0 kHz` `S32_LE`) MCLK/BCLK framing primer on cold-start `>= 352.8 kHz` NOS, DSD/DoP, and cross-crystal transitions.
   - **End-to-End Bit-Perfect Verification `"SDMV"` (`FlagStreamCRC`)** — computes IEEE 802.3 `CRC-32` directly on the hardware I²S DMA commit slice and verifies 100% bit-exact delivery against the sender's pre-network `StreamCRC32` (`AckVerified = 0x0080`).
 - **Two Selectable Audio Backends**
   1. **`mode: i2s_direct` (Default, Recommended)** — direct **ESP-IDF `driver/i2s_std.h`** DMA engine running in a dedicated high-priority FreeRTOS task pinned to `Core 1` (`APP_CPU`) with IRAM-safe I²S ISR (`CONFIG_I2S_ISR_IRAM_SAFE`), **APLL** support, configurable `MCLK` (`128x` / `256x` / `384x` / `512x`), `16 / 24 / 32-bit` PCM up to `384 kHz`, lossless **Native DSD → DoP (`0x05/0xFA`)** packing (`dsd_mode: dop`) or raw 1-bit Native DSD output (`dsd_mode: native`), and hardware `mute_pin` / `dsd_pin` GPIO control.
@@ -23,7 +23,7 @@ Turns an ESP32 board paired with an external I²S DAC (`PCM5102A`, `ES9038Q2M`, 
 - **PSRAM-Aware Lock-Free Buffering**
   - Automatically allocates the lock-free SPSC audio jitter ring and UDP ARQ reorder slots in `SPIRAM` when PSRAM is available (e.g., `ESP32-S3` / `ESP32-WROVER` / `ESP32-P4`), keeping internal SRAM free for Wi-Fi and the Home Assistant API stack.
 - **Dual Zero-Config Network Discovery**
-  - **DNS-SD / mDNS**: advertises `_sdmlink._tcp.local.` with `proto=sdmlink-v1`, `udp=iso`, `mtu=1360`, `features=reconfig,clock-hold,stream-crc` TXT records.
+  - **DNS-SD / mDNS (IANA `sdmlink`)**: advertises official IANA-registered `_sdmlink._tcp.local.` and `_sdmlink._udp.local.` services with `proto=sdmlink-v1`, `udp=iso`, `mtu=1360`, `features=reconfig,clock-hold,stream-crc`, `dsd`, and `pcm` TXT records.
   - **UPnP / SSDP**: built-in `urn:sdm-lab:service:SDMLink:1` multicast responder (`239.255.255.250:1900`, `TTL=4` for cross-VLAN SSDP relays) with `X-SDM-LINK` and `X-SDM-LINK-NAME` headers — works out of the box with [`sdm-ctl --send-sdm-link auto`](https://github.com/1orgar/sdm-ctl).
 
 ---
@@ -70,7 +70,7 @@ wifi:
 mdns:
 
 external_components:
-  - source: github://1orgar/esphome-sdm-link@v0.1.0
+  - source: github://1orgar/esphome-sdm-link@v0.2.0
     components: [sdm_link]
 
 sdm_link:
@@ -122,12 +122,13 @@ Complete example configurations are available in [`examples/`](examples/):
 | `slot_bit_width` | `32` | I²S slot width (`32` for lossless MSB-aligned 16/24/32-bit framing, or `16`) |
 | `mclk_multiple` | `256` | `MCLK` multiplier (`128`, `256`, `384`, `512`; auto-stepped to `128` above `192 kHz`) |
 | `use_apll` | `true` | Use fractional Audio PLL on SoCs with `SOC_I2S_SUPPORTS_APLL` |
+| `framing_primer` | `true` | Clock 20 ms base-rate (`44.1/48 kHz` `S32_LE`) MCLK/BCLK primer on `>= 352.8 kHz`, DSD/DoP & cross-grid switches |
 | `max_pcm_rate` | `384000` | Maximum accepted PCM sample rate in Hz (`8000..768000`) |
 | `dsd_mode` | `reject` | `reject` (PCM/DoP only), `dop` (lossless Native DSD → DoP 2×Fs), `native` (raw 1-bit DSD) |
 | `max_dsd_multiplier` | auto | Maximum accepted Native DSD multiplier (`0`, `64`, `128`, `256`, `512`) |
-| `buffer_size` | `65536` | SPSC audio ring buffer capacity in bytes (`16384..524288`) |
-| `target_buffer_ms` | `100` | Nominal buffer window in ms (steered around `~65%` by sender PI-PLL) |
-| `reorder_slots` | `32` | Power-of-two UDP ARQ reorder ring slots (`16`, `32`, `64`, `128`) |
+| `buffer_size` | `65536` | SPSC audio ring buffer capacity in bytes (`16384..2097152`, up to `2 MiB` in PSRAM) |
+| `target_buffer_ms` | `100` | Nominal buffer window in ms (steered around `600‰` / `60%` by sender PI-PLL) |
+| `reorder_slots` | `32` | Power-of-two UDP ARQ reorder ring slots (`16..2048`) |
 | `prebuffer_packets` | `8` | Initial UDP datagrams prebuffered before starting DMA output |
 | `use_psram` | `true` | Allocate audio & reorder buffers in PSRAM when available |
 | `clock_hold_ms` | `5000` | Zero-DC DAC PLL Clock-Hold retention timeout in ms (`0..60000`) |
@@ -176,6 +177,7 @@ make -C tests verify SDM_CTL_DIR=/path/to/sdm-ctl
 ## Specification & References
 
 - **IETF Internet-Draft (`draft-sholokhov-sdmlink-00`):** https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/
+- **IANA Service Name Registry (`sdmlink` `tcp` & `udp`, `[IANA #1499563]`):** https://www.iana.org/assignments/service-names-port-numbers
 - **SDM-Link Specification Portal (`sdm-lab.org`):** https://sdm-lab.org/spec/
 - **Canonical Reference Sender & Linux ALSA Endpoint (`sdm-ctl`):** https://github.com/1orgar/sdm-ctl
 

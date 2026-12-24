@@ -128,6 +128,7 @@ void SDMLinkComponent::setup() {
     i2s_cfg.slot_bit_width = this->slot_bit_width_;
     i2s_cfg.mclk_multiple = this->mclk_multiple_;
     i2s_cfg.use_apll = this->use_apll_;
+    i2s_cfg.framing_primer = this->framing_primer_;
     i2s_cfg.dma_desc_num = this->dma_desc_num_;
     i2s_cfg.dma_frame_num = this->dma_frame_num_;
     i2s_cfg.ring_buffer_bytes = this->buffer_size_;
@@ -242,7 +243,10 @@ void SDMLinkComponent::loop() {
         this->server_.set_local_ip(ip);
       }
 #if defined(USE_ESP32) && defined(USE_MDNS)
-      if (this->enable_mdns_ && !this->mdns_registered_) {
+      if (this->enable_mdns_ && !this->mdns_registered_ &&
+          this->sockets_started_.load(std::memory_order_acquire)) {
+        const uint16_t actual_tcp = this->server_.bound_tcp_port();
+        const uint16_t actual_udp = this->server_.bound_udp_port();
         const std::string dsd_str = std::to_string(this->effective_dsd_mult_);
         const std::string pcm_str = std::to_string(this->max_pcm_rate_);
         mdns_txt_item_t txt_items[6] = {
@@ -253,9 +257,12 @@ void SDMLinkComponent::loop() {
             {"dsd", dsd_str.c_str()},
             {"pcm", pcm_str.c_str()},
         };
-        if (mdns_service_add(nullptr, "_sdmlink", "_tcp", this->tcp_port_, txt_items, 6) == ESP_OK) {
+        // Official IANA Service Name Registry assignment [IANA #1499563]: sdmlink (tcp & udp)
+        if (mdns_service_add(nullptr, "_sdmlink", "_tcp", actual_tcp, txt_items, 6) == ESP_OK) {
+          (void) mdns_service_add(nullptr, "_sdmlink", "_udp", actual_udp, txt_items, 6);
           this->mdns_registered_ = true;
-          ESP_LOGI(TAG, "Registered mDNS service _sdmlink._tcp.local:%u", static_cast<unsigned>(this->tcp_port_));
+          ESP_LOGI(TAG, "Registered IANA mDNS services _sdmlink._tcp:%u & _sdmlink._udp:%u",
+                   static_cast<unsigned>(actual_tcp), static_cast<unsigned>(actual_udp));
         }
       }
 #endif
@@ -386,9 +393,9 @@ void SDMLinkComponent::dump_config() {
     ESP_LOGCONFIG(TAG, "  I2S Port: %d | BCLK: GPIO%d | LRCLK: GPIO%d | DOUT: GPIO%d | MCLK: %s", this->i2s_port_,
                   this->bclk_pin_, this->lrclk_pin_, this->dout_pin_,
                   this->mclk_pin_ >= 0 ? ("GPIO" + std::to_string(this->mclk_pin_)).c_str() : "unused");
-    ESP_LOGCONFIG(TAG, "  I2S Slot Width: %u-bit | MCLK Multiple: %ux | Use APLL: %s",
+    ESP_LOGCONFIG(TAG, "  I2S Slot Width: %u-bit | MCLK Multiple: %ux | Use APLL: %s | Framing Primer: %s",
                   static_cast<unsigned>(this->slot_bit_width_), static_cast<unsigned>(this->mclk_multiple_),
-                  YESNO(this->use_apll_));
+                  YESNO(this->use_apll_), YESNO(this->framing_primer_));
     const char *dsd_str =
         this->dsd_mode_ == DSDMode::DOP ? "DoP (2x PCM)" : (this->dsd_mode_ == DSDMode::NATIVE ? "Native 1-bit" : "Off");
     ESP_LOGCONFIG(TAG, "  Max PCM Rate: %u Hz | DSD Mode: %s", static_cast<unsigned>(this->max_pcm_rate_), dsd_str);

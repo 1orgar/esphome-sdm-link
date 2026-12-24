@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(USE_ESP32)
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <lwip/inet.h>
@@ -64,7 +64,7 @@ static constexpr auto kCRC32Table = make_crc32_table();
 void *alloc_arena(size_t bytes, bool prefer_psram, bool &out_in_psram, bool &out_custom) {
   out_in_psram = false;
   out_custom = false;
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(USE_ESP32)
   if (prefer_psram) {
     void *p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p != nullptr) {
@@ -90,7 +90,7 @@ void *alloc_arena(size_t bytes, bool prefer_psram, bool &out_in_psram, bool &out
 void free_arena(void *ptr, bool custom_alloc) {
   if (ptr == nullptr)
     return;
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(USE_ESP32)
   if (custom_alloc) {
     heap_caps_free(ptr);
     return;
@@ -177,7 +177,7 @@ uint32_t crc32_ieee_update(uint32_t prev_crc, const uint8_t *data, size_t len) {
 }
 
 uint64_t monotonic_micros() {
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(USE_ESP32)
   return static_cast<uint64_t>(esp_timer_get_time());
 #else
   const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -354,7 +354,7 @@ size_t SPSCAudioRing::read(uint8_t *dst, size_t max_len) {
 }
 
 // ============================================================================
-// UDPReorderRing Implementation
+// UDPReorderRing Implementation (PopBatch + DoP Zero-DC Concealment)
 // ============================================================================
 
 UDPReorderRing::~UDPReorderRing() {
@@ -368,9 +368,8 @@ bool UDPReorderRing::init(size_t num_slots, size_t prebuffer_packets, bool prefe
 
   if (num_slots < 16)
     num_slots = 16;
-  if (num_slots > 128)
-    num_slots = 128;
-  // Ensure power-of-2 slot count (16, 32, 64, 128)
+  if (num_slots > 2048)
+    num_slots = 2048;
   size_t p2 = 16;
   while (p2 < num_slots)
     p2 <<= 1;
@@ -395,6 +394,10 @@ bool UDPReorderRing::init(size_t num_slots, size_t prebuffer_packets, bool prefe
 }
 
 void UDPReorderRing::reset(bool is_dsd, size_t default_chunk_bytes) {
+  this->reset_for_stream(is_dsd, false, 2, default_chunk_bytes);
+}
+
+void UDPReorderRing::reset_for_stream(bool is_dsd, bool is_dop, uint16_t channels, size_t default_chunk_bytes) {
   if (default_chunk_bytes == 0 || default_chunk_bytes > kMaxUDPPayload)
     default_chunk_bytes = kDefaultUDPPayload;
   for (size_t i = 0; i < this->num_slots_; ++i) {
@@ -412,6 +415,8 @@ void UDPReorderRing::reset(bool is_dsd, size_t default_chunk_bytes) {
   this->buffered_ = 0;
   this->last_pkt_size_ = default_chunk_bytes;
   this->is_dsd_ = is_dsd;
+  this->is_dop_ = is_dop;
+  this->channels_ = channels > 0 ? channels : 2;
   this->last_nack_seq_ = 0;
   this->last_nack_us_ = 0;
   this->retransmitted_ = 0;
@@ -439,11 +444,10 @@ void UDPReorderRing::push(uint32_t seq, uint16_t flags, const uint8_t *payload, 
   } else {
     const int64_t diff = static_cast<int64_t>(seq) - static_cast<int64_t>(this->next_seq_);
     if (diff < 0) {
-      // Stale / already played packet
-      return;
+      return;  // Already played or substituted stale packet
     }
     if (diff >= static_cast<int64_t>(this->num_slots_)) {
-      // Large sequence jump: resync ring cleanly
+      // Large sequence jump forward: resync ring cleanly to avoid deadlock
       for (size_t i = 0; i < this->num_slots_; ++i) {
         this->slots_[i].valid = false;
       }
@@ -483,9 +487,44 @@ void UDPReorderRing::mark_eos() {
   }
 }
 
+UDPReorderRing::NackProbe UDPReorderRing::peek_nack(uint64_t now_us) {
+  NackProbe out{};
+  if (this->slots_ == nullptr || this->num_slots_ == 0 || !this->has_init_ || !this->started_)
+    return out;
+  if (this->max_seq_ <= this->next_seq_)
+    return out;
+
+  const Slot &cur = this->slots_[this->next_seq_ % this->num_slots_];
+  if (cur.valid && cur.seq == this->next_seq_)
+    return out;  // No gap at head
+
+  uint16_t missing = 0;
+  for (uint32_t s = this->next_seq_; s < this->max_seq_ && missing < 16; ++s) {
+    const Slot &probe = this->slots_[s % this->num_slots_];
+    if (probe.valid && probe.seq == s)
+      break;
+    missing++;
+  }
+  if (missing == 0)
+    missing = 1;
+
+  if (this->last_nack_seq_ != this->next_seq_ || (now_us - this->last_nack_us_) >= kNackCooldownUs) {
+    this->last_nack_seq_ = this->next_seq_;
+    this->last_nack_us_ = now_us;
+    out.nack_seq = this->next_seq_;
+    out.nack_count = missing;
+  }
+  return out;
+}
+
 UDPReorderRing::PopResult UDPReorderRing::pop(uint8_t *dst, size_t dst_cap, uint64_t now_us) {
+  const size_t single_cap = std::min<size_t>(dst_cap, kMaxUDPPayload);
+  return this->pop_batch(dst, single_cap, now_us);
+}
+
+UDPReorderRing::PopResult UDPReorderRing::pop_batch(uint8_t *dst, size_t dst_cap, uint64_t now_us) {
   PopResult res{};
-  if (this->slots_ == nullptr || this->num_slots_ == 0 || dst == nullptr)
+  if (this->slots_ == nullptr || this->num_slots_ == 0 || dst == nullptr || dst_cap == 0)
     return res;
 
   if (!this->has_init_) {
@@ -500,15 +539,29 @@ UDPReorderRing::PopResult UDPReorderRing::pop(uint8_t *dst, size_t dst_cap, uint
     return res;
   }
 
-  Slot &cur = this->slots_[this->next_seq_ % this->num_slots_];
-  if (cur.valid && cur.seq == this->next_seq_) {
-    const size_t n = std::min(static_cast<size_t>(cur.len), dst_cap);
-    std::memcpy(dst, cur.data, n);
+  // Fast-path: coalesce all contiguous valid packets that fit into dst_cap (sdm-ctl v0.8.1 PopBatch parity)
+  while (true) {
+    Slot &cur = this->slots_[this->next_seq_ % this->num_slots_];
+    if (!cur.valid || cur.seq != this->next_seq_)
+      break;
+
+    const size_t pkt_len = static_cast<size_t>(cur.len);
+    if (res.bytes > 0 && (res.bytes + pkt_len) > dst_cap)
+      return res;
+
+    const size_t copy_len = std::min(pkt_len, dst_cap);
+    std::memcpy(dst + res.bytes, cur.data, copy_len);
     cur.valid = false;
     if (this->buffered_ > 0)
       this->buffered_--;
     this->next_seq_++;
-    res.bytes = n;
+    res.bytes += copy_len;
+
+    if (res.bytes + kMaxUDPPayload > dst_cap)
+      break;
+  }
+
+  if (res.bytes > 0) {
     return res;
   }
 
@@ -521,33 +574,43 @@ UDPReorderRing::PopResult UDPReorderRing::pop(uint8_t *dst, size_t dst_cap, uint
   }
 
   // Sequence gap detected: count up to 16 contiguous missing datagrams for Selective NACK ARQ
+  const NackProbe nack = this->peek_nack(now_us);
+  res.nack_seq = nack.nack_seq;
+  res.nack_count = nack.nack_count;
+
+  // Conceal unrecoverable lost packet with zero-DC silence if deadline expired:
+  // - Native DSD: 0x69
+  // - DoP (FlagDoP S32_LE): alternating 0x05696900 / 0xFA696900 so DAC DoP lock never drops! (v0.8.7)
+  // - PCM: 0x00
   const uint32_t gap_total = this->max_seq_ - this->next_seq_;
-  uint16_t missing = 0;
-  for (uint32_t s = this->next_seq_; s < this->max_seq_ && missing < 16; ++s) {
-    const Slot &probe = this->slots_[s % this->num_slots_];
-    if (probe.valid && probe.seq == s)
-      break;
-    missing++;
-  }
-  if (missing == 0)
-    missing = 1;
-
-  if (this->last_nack_seq_ != this->next_seq_ || (now_us - this->last_nack_us_) >= kNackCooldownUs) {
-    this->last_nack_seq_ = this->next_seq_;
-    this->last_nack_us_ = now_us;
-    res.nack_seq = this->next_seq_;
-    res.nack_count = missing;
-  }
-
-  // Conceal unrecoverable lost packet with zero-DC silence (0x69 DSD / 0x00 PCM) if deadline expired
   const Slot &newest = this->slots_[this->max_seq_ % this->num_slots_];
-  const size_t high_water = this->num_slots_ > 8 ? (this->num_slots_ - 8) : (this->num_slots_ / 2);
+  const size_t high_water =
+      this->num_slots_ > 64 ? (this->num_slots_ - 32) : (this->num_slots_ > 8 ? (this->num_slots_ - 8) : (this->num_slots_ / 2));
+
   if (gap_total >= high_water || this->eos_seen_ ||
       (newest.valid && (now_us - newest.received_us) > kGapMaxWaitUs)) {
     size_t fill_bytes = this->last_pkt_size_;
     if (fill_bytes == 0 || fill_bytes > dst_cap)
       fill_bytes = std::min(kDefaultUDPPayload, dst_cap);
-    std::memset(dst, this->is_dsd_ ? 0x69 : 0x00, fill_bytes);
+
+    const size_t dop_pair_bytes = static_cast<size_t>(this->channels_) * 8u;
+    if (this->is_dop_ && this->channels_ > 0 && (fill_bytes % dop_pair_bytes) == 0) {
+      const size_t frames = fill_bytes / (static_cast<size_t>(this->channels_) * 4u);
+      size_t off = 0;
+      for (size_t f = 0; f < frames; ++f) {
+        const uint8_t marker = ((f & 1u) != 0) ? 0xFAu : 0x05u;
+        for (uint16_t ch = 0; ch < this->channels_; ++ch) {
+          dst[off + 0] = 0x00;
+          dst[off + 1] = 0x69;
+          dst[off + 2] = 0x69;
+          dst[off + 3] = marker;
+          off += 4;
+        }
+      }
+    } else {
+      std::memset(dst, this->is_dsd_ ? 0x69 : 0x00, fill_bytes);
+    }
+
     this->substituted_++;
     this->next_seq_++;
     res.bytes = fill_bytes;
@@ -621,7 +684,7 @@ bool SDMLinkServer::start_sockets() {
     return false;
   }
   (void) setsockopt(this->udp_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  int rcvbuf = 131072;
+  int rcvbuf = 262144;
   (void) setsockopt(this->udp_fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
   apply_audio_socket_qos(this->udp_fd_, false);
 
@@ -634,7 +697,6 @@ bool SDMLinkServer::start_sockets() {
   udp_addr.sin_port = htons(desired_udp_port);
 
   if (::bind(this->udp_fd_, reinterpret_cast<struct sockaddr *>(&udp_addr), sizeof(udp_addr)) < 0) {
-    // Ephemeral UDP fallback if primary UDP port is occupied
     udp_addr.sin_port = 0;
     if (::bind(this->udp_fd_, reinterpret_cast<struct sockaddr *>(&udp_addr), sizeof(udp_addr)) < 0) {
       ::close(this->udp_fd_);
@@ -700,7 +762,7 @@ void SDMLinkServer::set_local_ip(const std::string &ip) {
   std::lock_guard<std::mutex> lock(this->telemetry_mu_);
   if (this->local_ip_ != ip) {
     this->local_ip_ = ip;
-    this->ssdp_joined_ = false;  // Re-join multicast group on new interface IP
+    this->ssdp_joined_ = false;
   }
 }
 
@@ -721,6 +783,22 @@ uint16_t SDMLinkServer::alloc_session_id() {
       this->next_session_id_ = 1;
   }
   return this->next_session_id_;
+}
+
+uint16_t SDMLinkServer::compute_smoothed_fill_permille(bool &out_xrun) {
+  const uint16_t raw_fill = this->sink_->buffer_fill_permille(out_xrun);
+  // EMA low-pass filter (alpha = 0.30) removes discrete DMA batch step jumps so sender 600‰ PI-PLL never hunts!
+  if (this->smoothed_fill_permille_ < 0.0f || out_xrun) {
+    this->smoothed_fill_permille_ = static_cast<float>(raw_fill);
+  } else {
+    this->smoothed_fill_permille_ += 0.30f * (static_cast<float>(raw_fill) - this->smoothed_fill_permille_);
+  }
+  int out = static_cast<int>(this->smoothed_fill_permille_ + 0.5f);
+  if (out < 0)
+    out = 0;
+  if (out > 1000)
+    out = 1000;
+  return static_cast<uint16_t>(out);
 }
 
 void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
@@ -767,6 +845,15 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
     }
   }
 
+  // If TCP Mode B has a stalled full buffer, probe for abrupt peer TCP disconnect (EOF) without reading payload
+  if (this->client_fd_ >= 0 && this->state_ == SessionState::STREAMING_TCP && this->tcp_pending_bytes_ > 0) {
+    uint8_t probe = 0;
+    const ssize_t pn = ::recv(this->client_fd_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (pn == 0 || (pn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      this->close_active_session(true);
+    }
+  }
+
   fd_set rfds;
   FD_ZERO(&rfds);
   int max_fd = this->listen_fd_;
@@ -782,9 +869,8 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
       max_fd = this->ssdp_fd_;
   }
 
-  // In TCP Mode B, apply natural TCP backpressure if audio ring cannot fit pending chunk
-  const bool watch_client = (this->client_fd_ >= 0) &&
-                            !(this->state_ == SessionState::STREAMING_TCP && this->tcp_pending_bytes_ > 0);
+  const bool watch_client =
+      (this->client_fd_ >= 0) && !(this->state_ == SessionState::STREAMING_TCP && this->tcp_pending_bytes_ > 0);
   if (watch_client) {
     FD_SET(this->client_fd_, &rfds);
     if (this->client_fd_ > max_fd)
@@ -814,7 +900,6 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
       }
     }
   } else if (this->state_ == SessionState::STREAMING_UDP_ISO) {
-    // Opportunistically drain any newly arrived UDP packets even on select timeout
     this->drain_udp_socket();
   }
 
@@ -834,7 +919,6 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
 
     if (this->state_ == SessionState::STREAMING_UDP_ISO && this->client_fd_ >= 0) {
       if (this->clock_hold_active_ && this->clock_hold_until_us_ > 0 && now_us > this->clock_hold_until_us_) {
-        // Explicit Clock-Hold pause expired
         this->close_active_session(false);
         return;
       }
@@ -842,7 +926,7 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
       if ((now_us - this->last_beacon_us_) >= kBeaconIntervalUs) {
         this->last_beacon_us_ = now_us;
         bool xrun = false;
-        const uint16_t fill = this->sink_->buffer_fill_permille(xrun);
+        const uint16_t fill = this->compute_smoothed_fill_permille(xrun);
         uint16_t flags = kAckOK | kAckUDPIso;
         if (xrun)
           flags |= kAckXRUN;
@@ -861,7 +945,6 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
       }
     }
   } else if (this->state_ == SessionState::STREAMING_TCP && this->client_fd_ >= 0) {
-    // Flush any partially queued TCP Mode B audio chunk into AudioSink
     if (this->tcp_pending_bytes_ > 0) {
       const size_t rem = this->tcp_pending_bytes_ - this->tcp_pending_offset_;
       const size_t w = this->sink_->write_frames(this->tcp_chunk_buf_ + this->tcp_pending_offset_, rem);
@@ -870,9 +953,9 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
         this->tcp_pending_bytes_ = 0;
         this->tcp_pending_offset_ = 0;
         bool xrun = false;
-        const uint16_t fill = this->sink_->buffer_fill_permille(xrun);
+        const uint16_t fill = this->compute_smoothed_fill_permille(xrun);
         AckPacket ack{};
-        ack.ack_seq = static_cast<uint32_t>(this->seg_packets_);
+        ack.ack_seq = this->tcp_pending_seq_;
         ack.buffer_fill_permille = fill;
         ack.status_flags = kAckOK | (xrun ? kAckXRUN : 0);
         if (!this->send_ack(ack)) {
@@ -913,13 +996,10 @@ void SDMLinkServer::accept_pending_client() {
     return;
   }
 
-  // Pre-validate stream parameters BEFORE preempting any currently active session!
-  // This ensures an invalid probe (such as RFC Check 1) never interrupts an ongoing stream
-  // and immediately receives AckRejected (0x0004).
   const size_t bps = wire_bytes_per_sample(hdr.format);
   const bool fmt_is_native_dsd = (hdr.format == WIRE_FMT_DSD_U32_BE || hdr.format == WIRE_FMT_DSD_U32_LE);
   const bool is_dsd = ((hdr.flags & kFlagDSD) != 0) || fmt_is_native_dsd;
-  const bool is_dop = ((hdr.flags & kFlagDoP) != 0) && (hdr.format == WIRE_FMT_S32_LE);
+  const bool is_dop = !is_dsd && ((hdr.flags & kFlagDoP) != 0) && (hdr.format == WIRE_FMT_S32_LE);
 
   bool valid = (bps > 0) && (hdr.channels >= 1 && hdr.channels <= this->cfg_.max_channels) && (hdr.sample_rate >= 8000);
   if (valid) {
@@ -927,7 +1007,6 @@ void SDMLinkServer::accept_pending_client() {
       if (this->cfg_.dsd_mode == DSDMode::REJECT) {
         valid = false;
       } else if (this->cfg_.max_dsd_multiplier > 0) {
-        // DSD64 = 88200 Hz frame rate (2.8224 MHz / 32)
         const uint32_t max_dsd_frame_rate = (static_cast<uint32_t>(this->cfg_.max_dsd_multiplier) / 64u) * 96000u;
         if (hdr.sample_rate > max_dsd_frame_rate)
           valid = false;
@@ -972,7 +1051,7 @@ void SDMLinkServer::accept_pending_client() {
     this->telemetry_.stream_crc32.clear();
   }
 
-  if (!this->begin_segment(hdr, false)) {
+  if (!this->begin_segment(hdr, false, false)) {
     uint8_t raw[kAckPacketBytes];
     encode_ack_packet(raw, AckPacket{0, 0, kAckRejected});
     (void) this->write_exact(this->client_fd_, raw, sizeof(raw), 300);
@@ -980,7 +1059,7 @@ void SDMLinkServer::accept_pending_client() {
   }
 }
 
-bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig) {
+bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig, bool same_track_switch) {
   const size_t bps = wire_bytes_per_sample(hdr.format);
   if (bps == 0 || hdr.channels == 0 || hdr.channels > this->cfg_.max_channels || hdr.sample_rate < 8000)
     return false;
@@ -996,7 +1075,7 @@ bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig) {
   next_cfg.channels = hdr.channels;
   next_cfg.sample_rate = hdr.sample_rate;
   next_cfg.is_dsd = ((hdr.flags & kFlagDSD) != 0) || fmt_is_native_dsd;
-  next_cfg.is_dop = ((hdr.flags & kFlagDoP) != 0) && (hdr.format == WIRE_FMT_S32_LE);
+  next_cfg.is_dop = !next_cfg.is_dsd && ((hdr.flags & kFlagDoP) != 0) && (hdr.format == WIRE_FMT_S32_LE);
   next_cfg.clock_hold_ms = hdr.effective_clock_hold_ms(this->cfg_.default_clock_hold_ms);
 
   if (!this->sink_->supports(next_cfg))
@@ -1008,17 +1087,25 @@ bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig) {
     this->sink_->set_clock_hold(false);
   } else {
     if (this->sink_open_) {
-      this->sink_->drain_queued(120);
+      if (same_track_switch) {
+        // Live DSP rate/mode switch on the currently playing track (sdm-ctl v0.8.7):
+        // discard stale buffered old-rate audio immediately instead of waiting for drain!
+        this->sink_->discard_queued();
+      } else {
+        this->sink_->drain_queued(120);
+      }
     }
     if (!this->sink_->configure_stream(next_cfg, gapless))
       return false;
-    if (!is_reconfig)
+    if (!is_reconfig || same_track_switch)
       gapless = false;
+    this->smoothed_fill_permille_ = -1.0f;
   }
 
   this->sink_->reset_segment_crc();
   this->sink_open_ = true;
   this->active_stream_ = next_cfg;
+  this->active_stream_name_ = hdr.stream_name;
   this->check_crc_ = (hdr.flags & kFlagCRC32) != 0;
   this->want_stream_crc_ = (hdr.flags & kFlagStreamCRC) != 0;
   this->clock_hold_active_ = false;
@@ -1027,6 +1114,7 @@ bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig) {
   this->seg_packets_ = 0;
   this->tcp_pending_bytes_ = 0;
   this->tcp_pending_offset_ = 0;
+  this->tcp_pending_seq_ = 0;
 
   const bool want_udp_iso = (hdr.flags & kFlagUDPIso) != 0;
   uint16_t ack_flags = kAckOK;
@@ -1040,8 +1128,8 @@ bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig) {
     ack_flags |= kAckUDPIso;
     this->active_session_id_ = this->alloc_session_id();
     const size_t frame_bytes = bps * hdr.channels;
-    this->reorder_ring_.reset(next_cfg.is_dsd, optimal_udp_payload_bytes(frame_bytes));
-    // Flush any stale datagrams from previous session sitting in UDP socket queue
+    this->reorder_ring_.reset_for_stream(next_cfg.is_dsd, next_cfg.is_dop, next_cfg.channels,
+                                         optimal_udp_payload_bytes(frame_bytes));
     while (::recv(this->udp_fd_, this->udp_rx_buf_, sizeof(this->udp_rx_buf_), MSG_DONTWAIT) > 0) {
     }
     ack_seq = encode_handshake_udp(this->active_session_id_, this->bound_udp_port_.load(std::memory_order_relaxed));
@@ -1064,7 +1152,8 @@ bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig) {
     this->telemetry_.sample_rate = next_cfg.sample_rate;
     this->telemetry_.channels = next_cfg.channels;
     this->telemetry_.transport = want_udp_iso ? "udp-iso" : "tcp";
-    this->telemetry_.stream_name = hdr.stream_name.empty() ? ("SDM-Link (" + this->telemetry_.client + ")") : hdr.stream_name;
+    this->telemetry_.stream_name =
+        hdr.stream_name.empty() ? ("SDM-Link (" + this->telemetry_.client + ")") : hdr.stream_name;
     this->telemetry_.format_name = wire_format_name(hdr.format, next_cfg.is_dop);
     this->telemetry_.segments++;
   }
@@ -1079,11 +1168,14 @@ void SDMLinkServer::close_active_session(bool abort_sink) {
   }
 
   this->active_session_id_ = 0;
+  this->active_stream_name_.clear();
   this->state_ = SessionState::IDLE;
   this->clock_hold_active_ = false;
   this->clock_hold_until_us_ = 0;
+  this->smoothed_fill_permille_ = -1.0f;
   this->tcp_pending_bytes_ = 0;
   this->tcp_pending_offset_ = 0;
+  this->tcp_pending_seq_ = 0;
 
   if (this->client_fd_ >= 0) {
     ::close(this->client_fd_);
@@ -1111,7 +1203,7 @@ void SDMLinkServer::close_active_session(bool abort_sink) {
 }
 
 void SDMLinkServer::drain_udp_socket() {
-  for (int batch = 0; batch < 32; ++batch) {
+  for (int batch = 0; batch < 64; ++batch) {
     const ssize_t n = ::recv(this->udp_fd_, this->udp_rx_buf_, sizeof(this->udp_rx_buf_), MSG_DONTWAIT);
     if (n <= 0)
       break;
@@ -1150,8 +1242,24 @@ void SDMLinkServer::drain_udp_socket() {
 
 void SDMLinkServer::pump_reorder_ring() {
   const uint64_t now_us = monotonic_micros();
-  for (int iter = 0; iter < 32; ++iter) {
-    const auto res = this->reorder_ring_.pop(this->pop_chunk_buf_, sizeof(this->pop_chunk_buf_), now_us);
+  for (int iter = 0; iter < 16; ++iter) {
+    const size_t space = this->sink_->writable_bytes();
+    if (space < kMaxUDPPayload) {
+      // Downstream audio ring is temporarily saturated (e.g. large DSP burst):
+      // never block the TCP/UDP control loop (avoids full-pipe deadlock on TCP drop / SDMR!),
+      // while still probing for missing gaps so Selective NACK ARQ stays responsive.
+      const auto nack = this->reorder_ring_.peek_nack(now_us);
+      if (nack.nack_count > 0 && this->client_fd_ >= 0) {
+        AckPacket pkt{nack.nack_seq, nack.nack_count, static_cast<uint16_t>(kAckNACK | kAckUDPIso)};
+        if (!this->send_ack(pkt)) {
+          this->close_active_session(false);
+        }
+      }
+      return;
+    }
+
+    const size_t batch_cap = std::min<size_t>(space, sizeof(this->pop_batch_buf_));
+    const auto res = this->reorder_ring_.pop_batch(this->pop_batch_buf_, batch_cap, now_us);
 
     if (res.nack_count > 0 && this->client_fd_ >= 0) {
       AckPacket nack{};
@@ -1165,19 +1273,7 @@ void SDMLinkServer::pump_reorder_ring() {
     }
 
     if (res.bytes > 0) {
-      // Write frame-aligned payload into AudioSink (retrying briefly if ring near full)
-      size_t written = 0;
-      const uint64_t deadline_us = monotonic_micros() + 25000ULL;
-      while (written < res.bytes) {
-        const size_t w = this->sink_->write_frames(this->pop_chunk_buf_ + written, res.bytes - written);
-        written += w;
-        if (written >= res.bytes || monotonic_micros() >= deadline_us)
-          break;
-        struct timeval tv {
-          0, 1000
-        };
-        ::select(0, nullptr, nullptr, nullptr, &tv);
-      }
+      const size_t written = this->sink_->write_frames(this->pop_batch_buf_, res.bytes);
       this->seg_wire_bytes_ += written;
 
       if (this->clock_hold_active_) {
@@ -1214,19 +1310,20 @@ void SDMLinkServer::wait_and_flush_udp_tail(uint32_t target_eos_seq, uint32_t ma
 void SDMLinkServer::handle_udp_iso_control_readable() {
   PacketHeader ph{};
   if (!this->read_packet_header(this->client_fd_, ph, 500)) {
-    // Peer closed TCP control connection -> RFC 8085 cleanup
-    this->wait_and_flush_udp_tail(0, 15);
-    this->close_active_session(false);
+    // Peer closed TCP control connection -> immediate RFC 8085 cleanup without blocking on full pipe!
+    if (this->sink_ != nullptr && this->sink_->writable_bytes() >= kMaxUDPPayload) {
+      this->wait_and_flush_udp_tail(0, 10);
+    }
+    this->close_active_session(true);
     return;
   }
 
   if (ph.payload_len != 0) {
-    // Ignore unexpected non-control payload in UDP-ISO mode
     uint32_t rem = ph.payload_len;
     while (rem > 0) {
       const size_t chunk = std::min<size_t>(rem, sizeof(this->tcp_chunk_buf_));
       if (!this->read_exact(this->client_fd_, this->tcp_chunk_buf_, chunk, 500)) {
-        this->close_active_session(false);
+        this->close_active_session(true);
         return;
       }
       rem -= static_cast<uint32_t>(chunk);
@@ -1287,16 +1384,29 @@ void SDMLinkServer::handle_udp_iso_control_readable() {
       }
       this->clock_hold_active_ = false;
       this->sink_->set_clock_hold(false);
-      this->wait_and_flush_udp_tail(ph.seq, 60);
 
-      // Accumulate previous UDP segment ARQ counters before resetting reorder ring
+      const bool next_native_dsd =
+          (next_hdr.format == WIRE_FMT_DSD_U32_BE || next_hdr.format == WIRE_FMT_DSD_U32_LE);
+      const bool next_dsd = ((next_hdr.flags & kFlagDSD) != 0) || next_native_dsd;
+      const bool next_dop = !next_dsd && ((next_hdr.flags & kFlagDoP) != 0) && (next_hdr.format == WIRE_FMT_S32_LE);
+
+      const bool same_track_param_change =
+          !this->active_stream_name_.empty() && (next_hdr.stream_name == this->active_stream_name_) &&
+          (next_hdr.sample_rate != this->active_stream_.sample_rate ||
+           next_hdr.format != this->active_stream_.wire_format || next_hdr.channels != this->active_stream_.channels ||
+           next_dsd != this->active_stream_.is_dsd || next_dop != this->active_stream_.is_dop);
+
+      if (!same_track_param_change) {
+        this->wait_and_flush_udp_tail(ph.seq, 60);
+      }
+
       {
         std::lock_guard<std::mutex> lock(this->telemetry_mu_);
         this->telemetry_.retransmits += this->reorder_ring_.retransmitted();
         this->telemetry_.substituted += this->reorder_ring_.substituted();
       }
 
-      if (!this->begin_segment(next_hdr, true)) {
+      if (!this->begin_segment(next_hdr, true, same_track_param_change)) {
         (void) this->send_ack(AckPacket{0, 0, kAckRejected});
         this->close_active_session(true);
       }
@@ -1317,7 +1427,7 @@ void SDMLinkServer::handle_udp_iso_control_readable() {
 void SDMLinkServer::handle_tcp_mode_readable() {
   PacketHeader ph{};
   if (!this->read_packet_header(this->client_fd_, ph, 1500)) {
-    this->close_active_session(false);
+    this->close_active_session(true);
     return;
   }
 
@@ -1357,7 +1467,20 @@ void SDMLinkServer::handle_tcp_mode_readable() {
         }
         this->clock_hold_active_ = false;
         this->sink_->set_clock_hold(false);
-        if (!this->begin_segment(next_hdr, true)) {
+
+        const bool next_native_dsd =
+            (next_hdr.format == WIRE_FMT_DSD_U32_BE || next_hdr.format == WIRE_FMT_DSD_U32_LE);
+        const bool next_dsd = ((next_hdr.flags & kFlagDSD) != 0) || next_native_dsd;
+        const bool next_dop =
+            !next_dsd && ((next_hdr.flags & kFlagDoP) != 0) && (next_hdr.format == WIRE_FMT_S32_LE);
+
+        const bool same_track_param_change =
+            !this->active_stream_name_.empty() && (next_hdr.stream_name == this->active_stream_name_) &&
+            (next_hdr.sample_rate != this->active_stream_.sample_rate ||
+             next_hdr.format != this->active_stream_.wire_format || next_hdr.channels != this->active_stream_.channels ||
+             next_dsd != this->active_stream_.is_dsd || next_dop != this->active_stream_.is_dop);
+
+        if (!this->begin_segment(next_hdr, true, same_track_param_change)) {
           (void) this->send_ack(AckPacket{0, 0, kAckRejected});
           this->close_active_session(true);
         }
@@ -1424,11 +1547,12 @@ void SDMLinkServer::handle_tcp_mode_readable() {
   if (written < ph.payload_len) {
     this->tcp_pending_bytes_ = ph.payload_len;
     this->tcp_pending_offset_ = written;
+    this->tcp_pending_seq_ = ph.seq;
     return;
   }
 
   bool xrun = false;
-  const uint16_t fill = this->sink_->buffer_fill_permille(xrun);
+  const uint16_t fill = this->compute_smoothed_fill_permille(xrun);
   if (!this->send_ack(AckPacket{ph.seq, fill, static_cast<uint16_t>(kAckOK | (xrun ? kAckXRUN : 0))})) {
     this->close_active_session(false);
     return;
@@ -1454,7 +1578,7 @@ bool SDMLinkServer::read_exact(int fd, uint8_t *dst, size_t len, uint32_t timeou
       continue;
     }
     if (n == 0)
-      return false;  // EOF
+      return false;
 
     if (errno == EINTR)
       continue;
@@ -1624,7 +1748,6 @@ void SDMLinkServer::handle_ssdp_readable() {
   if (upper.rfind("M-SEARCH ", 0) != 0 || upper.find("SSDP:DISCOVER") == std::string::npos)
     return;
 
-  // Extract ST header
   std::string st_val;
   size_t pos = 0;
   while (pos < pkt.size()) {

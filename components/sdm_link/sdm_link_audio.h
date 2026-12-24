@@ -6,6 +6,7 @@
 
 #include "sdm_link_protocol.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -39,23 +40,69 @@ enum class I2SCommFormat : uint8_t {
 };
 
 // ============================================================================
-// Portable Bit-Exact Wire -> Stereo I2S Unpackers & Zero-DC Silence Generators
-// Tested on POSIX host and executed on Core 1 I2S DMA Writer Task on ESP32.
+// Portable Clock-Grid, Framing Primer & Buffer Fill Helpers (sdm-ctl v0.8.7)
 // ============================================================================
 
-// Unpacks `num_frames` of wire-format audio (`src`) into stereo I2S DMA output (`dst`).
-// - When `pack_native_dsd_to_dop == true` and wire_fmt is DSD_U32_BE/LE:
-//   1 wire stereo frame (8 B @ Fs) -> 2 stereo S32_LE DoP frames (16 B @ 2*Fs), toggling `dop_phase`.
-// - When `slot_bits == 32`: outputs stereo 32-bit LE frames (8 B/frame).
-// - When `slot_bits == 16` (only valid for WIRE_FMT_S16_LE): outputs stereo 16-bit LE frames (4 B/frame).
-// Returns total output bytes written to `dst`.
+inline bool is_48k_clock_family(uint32_t rate) {
+  return rate > 0 && (rate % 48000u == 0) && (rate % 44100u != 0);
+}
+
+// Determines whether external AKM/ESS I2S MCLK/BCLK dividers & DoP state machines
+// should be primed with 20 ms of base-rate (44.1 / 48.0 kHz) S32_LE zero-DC silence
+// before opening target rate (synced with sdm-ctl v0.8.7 needsBaseRatePCMPrimer):
+//   1. Cold start (prev_rate == 0) into >= 352.8 kHz PCM or into DSD / DoP.
+//   2. Transitioning from DSD / DoP into >= 176.4 kHz PCM.
+//   3. Any rate change entering >= 352.8 kHz high-speed NOS PCM.
+//   4. Crossing 44.1k <-> 48k crystal clock families when either side uses DSD/DoP or >= 176.4 kHz.
+inline bool needs_base_rate_i2s_primer(bool prev_dsd_or_dop, uint32_t prev_rate, bool new_dsd_or_dop,
+                                       uint32_t hw_rate) {
+  if (hw_rate == 0)
+    return false;
+  if (prev_rate == 0) {
+    return new_dsd_or_dop || (!new_dsd_or_dop && hw_rate >= 352800u);
+  }
+  if (prev_dsd_or_dop && !new_dsd_or_dop && hw_rate >= 176400u) {
+    return true;
+  }
+  if (!new_dsd_or_dop && hw_rate >= 352800u && prev_rate != hw_rate) {
+    return true;
+  }
+  if (is_48k_clock_family(prev_rate) != is_48k_clock_family(hw_rate)) {
+    if (new_dsd_or_dop || prev_dsd_or_dop || hw_rate >= 176400u || prev_rate >= 176400u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Maps ring occupancy onto 0..1000‰:
+// - Linear 0..850‰ across 0..0.85 * target_bytes (so 60% of target_buffer_ms == exact 600‰ PI-PLL setpoint).
+// - Smooth burst headroom 850..1000‰ across 0.85 * target_bytes .. ring_capacity when large PSRAM rings absorb bursts.
+inline uint16_t compute_buffer_fill_permille(size_t readable_bytes, size_t target_bytes, size_t ring_capacity) {
+  if (target_bytes == 0 || readable_bytes == 0)
+    return 0;
+  const uint64_t linear_p = (static_cast<uint64_t>(readable_bytes) * 1000ULL) / static_cast<uint64_t>(target_bytes);
+  if (ring_capacity <= target_bytes || linear_p <= 850ULL) {
+    return static_cast<uint16_t>(std::min<uint64_t>(1000ULL, linear_p));
+  }
+  const size_t knee_bytes = (target_bytes * 85u) / 100u;
+  if (readable_bytes >= ring_capacity || ring_capacity <= knee_bytes)
+    return 1000;
+  const uint64_t extra =
+      (static_cast<uint64_t>(readable_bytes - knee_bytes) * 150ULL) / static_cast<uint64_t>(ring_capacity - knee_bytes);
+  return static_cast<uint16_t>(std::min<uint64_t>(1000ULL, 850ULL + extra));
+}
+
+// ============================================================================
+// Portable Bit-Exact Wire -> Stereo I2S Unpackers & Zero-DC Silence Generators
+// ============================================================================
+
 inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, uint16_t wire_fmt, uint16_t channels,
                                         uint8_t slot_bits, bool pack_native_dsd_to_dop, bool &dop_phase, uint8_t *dst) {
   if (num_frames == 0 || src == nullptr || dst == nullptr)
     return 0;
 
   if (pack_native_dsd_to_dop && (wire_fmt == WIRE_FMT_DSD_U32_BE || wire_fmt == WIRE_FMT_DSD_U32_LE)) {
-    // Each channel has 4 DSD bytes (32 1-bit samples) per SDM-Link frame -> 2 DoP frames (16 bits/ch each)
     uint8_t *out = dst;
     const size_t ch_stride = (channels >= 2) ? 4 : 0;
     const size_t frame_stride = 4 * static_cast<size_t>(channels);
@@ -75,7 +122,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
         r2 = in_r[2];
         r3 = in_r[3];
       } else {
-        // DSD_U32_LE: temporal earliest byte B0 is at offset +3, latest B3 at +0
         l0 = in_l[3];
         l1 = in_l[2];
         l2 = in_l[1];
@@ -86,7 +132,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
         r3 = in_r[0];
       }
 
-      // DoP Frame A (earliest 16 DSD bits)
       const uint8_t m0 = dop_phase ? 0xFAu : 0x05u;
       dop_phase = !dop_phase;
       out[0] = 0x00;
@@ -98,7 +143,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
       out[6] = r0;
       out[7] = m0;
 
-      // DoP Frame B (next 16 DSD bits)
       const uint8_t m1 = dop_phase ? 0xFAu : 0x05u;
       dop_phase = !dop_phase;
       out[8] = 0x00;
@@ -120,7 +164,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
       std::memcpy(dst, src, bytes);
       return bytes;
     }
-    // Mono S16_LE -> Stereo S16_LE
     uint8_t *out = dst;
     for (size_t f = 0; f < num_frames; ++f) {
       const uint8_t b0 = src[f * 2];
@@ -134,7 +177,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
     return num_frames * 4;
   }
 
-  // 32-bit stereo I2S output slots (8 bytes per stereo frame)
   switch (wire_fmt) {
     case WIRE_FMT_S32_LE:
     case WIRE_FMT_DSD_U32_LE: {
@@ -155,8 +197,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
     }
 
     case WIRE_FMT_DSD_U32_BE: {
-      // ESP32 I2S shifts out bit 31 (byte[3] MSB in LE RAM) first in time.
-      // Swap [B0, B1, B2, B3] -> [B3, B2, B1, B0] so B0 bit 7 shifts out earliest per SACD/DSDIFF spec!
       uint8_t *out = dst;
       const size_t stride = 4 * static_cast<size_t>(channels);
       for (size_t f = 0; f < num_frames; ++f) {
@@ -176,7 +216,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
     }
 
     case WIRE_FMT_S24_3LE: {
-      // Lossless MSB-aligned 24->32 expansion: [b0, b1, b2] -> [0x00, b0, b1, b2]
       uint8_t *out = dst;
       const size_t stride = 3 * static_cast<size_t>(channels);
       for (size_t f = 0; f < num_frames; ++f) {
@@ -196,7 +235,6 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
     }
 
     case WIRE_FMT_S16_LE: {
-      // Lossless MSB-aligned 16->32 expansion: [b0, b1] -> [0x00, 0x00, b0, b1]
       uint8_t *out = dst;
       const size_t stride = 2 * static_cast<size_t>(channels);
       for (size_t f = 0; f < num_frames; ++f) {
@@ -220,10 +258,8 @@ inline size_t unpack_wire_frames_to_i2s(const uint8_t *src, size_t num_frames, u
   }
 }
 
-// Generates `num_hw_frames` of clickless zero-DC hardware I2S silence:
-// - Native DSD: balanced 0x69 (01101001b)
-// - DoP (S32_LE): alternating 0x05696900 / 0xFA696900
-// - PCM: 0x00
+// Generates `num_hw_frames` of clickless zero-DC hardware I2S silence.
+// When `is_dop == true`, `num_hw_frames` should be even so 0x05/0xFA DoP marker parity is preserved!
 inline size_t fill_i2s_zero_dc_silence(uint8_t *dst, size_t num_hw_frames, uint8_t slot_bits, bool is_native_dsd,
                                        bool is_dop, bool &dop_phase) {
   const size_t frame_bytes = (slot_bits == 16) ? 4 : 8;
@@ -252,9 +288,7 @@ inline size_t fill_i2s_zero_dc_silence(uint8_t *dst, size_t num_hw_frames, uint8
 #ifdef USE_ESP32
 
 // ============================================================================
-// Backend 1: Direct ESP-IDF 5.x I2S Standard DMA Sink (`driver/i2s_std.h`)
-// Supports dynamic multi-rate hot-switching ("SDMR"), APLL, MCLK, zero-DC
-// Clock-Hold ("SDMH"), Native DSD / DoP, and DMA-commit StreamCRC32 ("SDMV").
+// Backend 1: Direct ESP-IDF 5.x / 6.x I2S Standard DMA Sink (`driver/i2s_std.h`)
 // ============================================================================
 struct DirectI2SConfig {
   int i2s_port{0};
@@ -266,6 +300,7 @@ struct DirectI2SConfig {
   uint8_t slot_bit_width{32};     // 32 (default) or 16
   uint16_t mclk_multiple{256};    // 128, 256, 384, 512
   bool use_apll{true};
+  bool framing_primer{true};      // Base-rate 44.1/48k S32_LE primer for >=352.8k / DSD / cross-grid switches
   uint32_t dma_desc_num{8};
   uint32_t dma_frame_num{256};
   size_t ring_buffer_bytes{65536};
@@ -295,8 +330,10 @@ class DirectI2SAudioSink final : public AudioSink {
   bool supports(const StreamConfig &cfg) const override;
   bool configure_stream(const StreamConfig &cfg, bool &out_gapless) override;
   void reset_segment_crc() override;
+  size_t writable_bytes() const override;
   size_t write_frames(const uint8_t *data, size_t len) override;
   void set_clock_hold(bool active) override;
+  void discard_queued() override;
   void drain_queued(uint32_t timeout_ms) override;
   void stop_stream(bool abort_immediately) override;
   uint16_t buffer_fill_permille(bool &out_xrun_since_last) override;
@@ -312,6 +349,7 @@ class DirectI2SAudioSink final : public AudioSink {
   static void writer_task_entry(void *arg);
   void writer_task_loop();
   bool open_or_reconfig_i2s_locked(uint32_t hw_rate, uint8_t hw_slot_bits);
+  void write_priming_silence_locked(uint32_t hw_rate, uint8_t hw_bits, bool native_dsd, bool dop, uint32_t dur_ms);
   void close_i2s_locked();
 
   DirectI2SConfig cfg_{};
@@ -326,7 +364,6 @@ class DirectI2SAudioSink final : public AudioSink {
   TaskHandle_t writer_task_{nullptr};
   std::atomic<bool> task_running_{false};
 
-  // Protects hardware channel reconfiguration & active stream unpacker parameters
   mutable std::mutex hw_mu_;
   StreamConfig stream_cfg_{};
   bool stream_active_{false};
@@ -334,7 +371,7 @@ class DirectI2SAudioSink final : public AudioSink {
   bool hw_is_native_dsd_{false};
   bool hw_is_dop_{false};
   bool dop_phase_{false};
-  size_t wire_frame_bytes_{8};
+  std::atomic<size_t> wire_frame_bytes_{8};
   size_t effective_target_bytes_{32768};
   uint64_t tail_hold_until_us_{0};
 
@@ -347,8 +384,7 @@ class DirectI2SAudioSink final : public AudioSink {
   uint32_t dma_crc32_{0};
   uint64_t dma_committed_bytes_{0};
 
-  // Scratch buffers used exclusively by writer_task_loop() (off stack)
-  static constexpr size_t kBatchFrames = 192;
+  static constexpr size_t kBatchFrames = 256;
   uint8_t wire_batch_buf_[kBatchFrames * 8]{};
   uint8_t i2s_out_buf_[kBatchFrames * 16]{};  // Up to 2x expansion for Native DSD -> DoP
 };
@@ -398,8 +434,10 @@ class ESPHomeSpeakerAudioSink final : public AudioSink {
   bool supports(const StreamConfig &cfg) const override;
   bool configure_stream(const StreamConfig &cfg, bool &out_gapless) override;
   void reset_segment_crc() override;
+  size_t writable_bytes() const override;
   size_t write_frames(const uint8_t *data, size_t len) override;
   void set_clock_hold(bool active) override;
+  void discard_queued() override;
   void drain_queued(uint32_t timeout_ms) override;
   void stop_stream(bool abort_immediately) override;
   uint16_t buffer_fill_permille(bool &out_xrun_since_last) override;
@@ -425,7 +463,7 @@ class ESPHomeSpeakerAudioSink final : public AudioSink {
   bool active_{false};
   uint32_t max_pcm_rate_{192000};
   uint32_t target_buffer_ms_{100};
-  size_t wire_frame_bytes_{8};
+  std::atomic<size_t> wire_frame_bytes_{8};
   size_t effective_target_bytes_{32768};
 
   std::atomic<bool> explicit_clock_hold_{false};

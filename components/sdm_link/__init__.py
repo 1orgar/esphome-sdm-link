@@ -27,6 +27,7 @@ CONF_COMM_FORMAT = "comm_format"
 CONF_SLOT_BIT_WIDTH = "slot_bit_width"
 CONF_MCLK_MULTIPLE = "mclk_multiple"
 CONF_USE_APLL = "use_apll"
+CONF_FRAMING_PRIMER = "framing_primer"
 CONF_DMA_DESC_NUM = "dma_desc_num"
 CONF_DMA_FRAME_NUM = "dma_frame_num"
 
@@ -145,6 +146,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_SLOT_BIT_WIDTH, default=32): cv.one_of(16, 32, int=True),
             cv.Optional(CONF_MCLK_MULTIPLE, default=256): cv.one_of(128, 256, 384, 512, int=True),
             cv.Optional(CONF_USE_APLL, default=True): cv.boolean,
+            cv.Optional(CONF_FRAMING_PRIMER, default=True): cv.boolean,
             cv.Optional(CONF_DMA_DESC_NUM, default=8): cv.int_range(min=4, max=32),
             cv.Optional(CONF_DMA_FRAME_NUM, default=256): cv.int_range(min=64, max=1024),
             # Protocol, DSD & Jitter Buffer settings
@@ -153,9 +155,11 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_MAX_DSD_MULTIPLIER, default=0): cv.one_of(
                 0, 64, 128, 256, 512, int=True
             ),
-            cv.Optional(CONF_BUFFER_SIZE, default=65536): cv.int_range(min=16384, max=524288),
+            cv.Optional(CONF_BUFFER_SIZE, default=65536): cv.int_range(min=16384, max=2097152),
             cv.Optional(CONF_TARGET_BUFFER_MS, default=100): cv.int_range(min=20, max=500),
-            cv.Optional(CONF_REORDER_SLOTS, default=32): cv.one_of(16, 32, 64, 128, int=True),
+            cv.Optional(CONF_REORDER_SLOTS, default=32): cv.one_of(
+                16, 32, 64, 128, 256, 512, 1024, 2048, int=True
+            ),
             cv.Optional(CONF_PREBUFFER_PACKETS, default=8): cv.int_range(min=1, max=64),
             cv.Optional(CONF_USE_PSRAM, default=True): cv.boolean,
             cv.Optional(CONF_CLOCK_HOLD_MS, default=5000): cv.int_range(min=0, max=60000),
@@ -234,6 +238,7 @@ async def to_code(config):
     cg.add(var.set_slot_bit_width(config[CONF_SLOT_BIT_WIDTH]))
     cg.add(var.set_mclk_multiple(config[CONF_MCLK_MULTIPLE]))
     cg.add(var.set_use_apll(config[CONF_USE_APLL]))
+    cg.add(var.set_framing_primer(config[CONF_FRAMING_PRIMER]))
     cg.add(var.set_dma_desc_num(config[CONF_DMA_DESC_NUM]))
     cg.add(var.set_dma_frame_num(config[CONF_DMA_FRAME_NUM]))
 

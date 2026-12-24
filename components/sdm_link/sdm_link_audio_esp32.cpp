@@ -3,8 +3,8 @@
 #ifdef USE_ESP32
 
 #include <algorithm>
-#include <esp_idf_version.h>
 #include <driver/gpio.h>
+#include <esp_idf_version.h>
 #include <soc/soc_caps.h>
 
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0)
@@ -17,8 +17,6 @@ namespace sdm_link {
 namespace {
 
 i2s_mclk_multiple_t resolve_mclk_multiple(uint16_t mult, uint32_t hw_rate) {
-  // Above 192 kHz (e.g., 352.8 / 384 kHz), 256 * Fs = 98.3 MHz exceeds PLL_160M divider range on ESP32-S3/C6;
-  // step down automatically to 128 * Fs (49.152 MHz) so 352.8/384 kHz and DSD128 DoP lock cleanly.
   if (hw_rate > 192000 && mult >= 256) {
     return I2S_MCLK_MULTIPLE_128;
   }
@@ -177,7 +175,6 @@ bool DirectI2SAudioSink::open_or_reconfig_i2s_locked(uint32_t hw_rate, uint8_t h
     esp_err_t err = i2s_channel_init_std_mode(this->tx_chan_, &std_cfg);
 #if defined(SOC_I2S_SUPPORTS_APLL) && SOC_I2S_SUPPORTS_APLL
     if (err != ESP_OK && std_cfg.clk_cfg.clk_src == I2S_CLK_SRC_APLL) {
-      // Fallback to default PLL if APLL cannot synthesize requested frequency
       std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
       err = i2s_channel_init_std_mode(this->tx_chan_, &std_cfg);
     }
@@ -222,6 +219,30 @@ bool DirectI2SAudioSink::open_or_reconfig_i2s_locked(uint32_t hw_rate, uint8_t h
   return true;
 }
 
+void DirectI2SAudioSink::write_priming_silence_locked(uint32_t hw_rate, uint8_t hw_bits, bool native_dsd, bool dop,
+                                                      uint32_t dur_ms) {
+  if (this->tx_chan_ == nullptr || !this->chan_enabled_ || dur_ms == 0)
+    return;
+
+  size_t total_frames = (static_cast<size_t>(hw_rate) * static_cast<size_t>(dur_ms)) / 1000u;
+  if (total_frames < 64)
+    total_frames = 64;
+  // Strictly even frame count so 0x05/0xFA DoP marker parity never inverts!
+  if ((total_frames & 1u) != 0)
+    total_frames++;
+
+  const size_t max_chunk = kBatchFrames & ~size_t(1);
+  while (total_frames >= 2) {
+    const size_t n = std::min(total_frames, max_chunk);
+    const size_t sil_bytes =
+        fill_i2s_zero_dc_silence(this->i2s_out_buf_, n, hw_bits, native_dsd, dop, this->dop_phase_);
+    size_t bw = 0;
+    if (i2s_channel_write(this->tx_chan_, this->i2s_out_buf_, sil_bytes, &bw, pdMS_TO_TICKS(35)) != ESP_OK && bw == 0)
+      break;
+    total_frames -= n;
+  }
+}
+
 void DirectI2SAudioSink::close_i2s_locked() {
   if (this->tx_chan_ != nullptr) {
     if (this->chan_enabled_) {
@@ -246,26 +267,40 @@ bool DirectI2SAudioSink::configure_stream(const StreamConfig &cfg, bool &out_gap
   const bool hw_dop = cfg.is_dop || pack_dop;
 
   const uint32_t hw_rate = pack_dop ? (cfg.sample_rate * 2u) : cfg.sample_rate;
-  const uint8_t hw_bits = (this->cfg_.slot_bit_width == 16 && cfg.wire_format == WIRE_FMT_S16_LE && !hw_dop &&
-                           !hw_native_dsd)
-                              ? 16
-                              : 32;
+  const uint8_t hw_bits =
+      (this->cfg_.slot_bit_width == 16 && cfg.wire_format == WIRE_FMT_S16_LE && !hw_dop && !hw_native_dsd) ? 16 : 32;
 
   std::lock_guard<std::mutex> lock(this->hw_mu_);
 
+  const uint32_t prev_rate = this->current_hw_rate_;
+  const bool prev_dsd_or_dop = this->hw_is_native_dsd_ || this->hw_is_dop_;
+  const bool new_dsd_or_dop = hw_native_dsd || hw_dop;
   const bool mode_changed = (this->hw_is_native_dsd_ != hw_native_dsd) || (this->hw_is_dop_ != hw_dop);
   const bool clock_matches = this->chan_initialized_ && this->chan_enabled_ && (this->current_hw_rate_ == hw_rate) &&
                              (this->current_hw_bits_ == hw_bits) && !mode_changed;
 
   if (clock_matches) {
-    // Hardware I2S clock & mode match! Keep BCLK/LRCLK/MCLK locked uninterrupted (True Gapless)!
     out_gapless = true;
   } else {
     out_gapless = false;
-    if (mode_changed && this->cfg_.on_mute_changed) {
+    if (this->cfg_.on_mute_changed) {
       this->cfg_.on_mute_changed(true);
     }
     this->ring_.reset();
+
+    // Cold-start & cross-grid / >=352.8 kHz / DSD base-rate I2S framing primer (sdm-ctl v0.8.7 parity):
+    // clocks 20 ms of base-rate (44.1 / 48.0 kHz) 32-bit zero-DC PCM silence so external AKM/ESS DAC
+    // MCLK/BCLK dividers & DoP state machines reset cleanly before locking target clock!
+    if (this->cfg_.framing_primer && needs_base_rate_i2s_primer(prev_dsd_or_dop, prev_rate, new_dsd_or_dop, hw_rate)) {
+      if (this->cfg_.on_dsd_changed) {
+        this->cfg_.on_dsd_changed(false);
+      }
+      const uint32_t base_rate = is_48k_clock_family(hw_rate) ? 48000u : 44100u;
+      if (this->open_or_reconfig_i2s_locked(base_rate, 32)) {
+        this->dop_phase_ = false;
+        this->write_priming_silence_locked(base_rate, 32, false, false, 20);
+      }
+    }
 
     if (!this->open_or_reconfig_i2s_locked(hw_rate, hw_bits)) {
       return false;
@@ -275,23 +310,21 @@ bool DirectI2SAudioSink::configure_stream(const StreamConfig &cfg, bool &out_gap
       this->cfg_.on_dsd_changed(hw_native_dsd);
     }
 
-    // Prime 64 frames of clickless zero-DC silence on mode/rate switch before unmuting DAC
+    // Prime 15 ms of even-frame-aligned clickless zero-DC target silence before unmuting DAC
     this->dop_phase_ = false;
-    const size_t sil_bytes =
-        fill_i2s_zero_dc_silence(this->i2s_out_buf_, 64, hw_bits, hw_native_dsd, hw_dop, this->dop_phase_);
-    size_t bw = 0;
-    (void) i2s_channel_write(this->tx_chan_, this->i2s_out_buf_, sil_bytes, &bw, pdMS_TO_TICKS(20));
+    this->write_priming_silence_locked(hw_rate, hw_bits, hw_native_dsd, hw_dop, 15);
   }
 
   this->stream_cfg_ = cfg;
   this->pack_to_dop_ = pack_dop;
   this->hw_is_native_dsd_ = hw_native_dsd;
   this->hw_is_dop_ = hw_dop;
-  this->wire_frame_bytes_ = wire_bytes_per_sample(cfg.wire_format) * static_cast<size_t>(cfg.channels);
-  if (this->wire_frame_bytes_ == 0)
-    this->wire_frame_bytes_ = 8;
+  size_t fb = wire_bytes_per_sample(cfg.wire_format) * static_cast<size_t>(cfg.channels);
+  if (fb == 0)
+    fb = 8;
+  this->wire_frame_bytes_.store(fb, std::memory_order_relaxed);
   this->effective_target_bytes_ =
-      compute_target_bytes(cfg.sample_rate, this->wire_frame_bytes_, this->cfg_.target_buffer_ms, this->ring_.capacity());
+      compute_target_bytes(cfg.sample_rate, fb, this->cfg_.target_buffer_ms, this->ring_.capacity());
   this->stream_active_ = true;
   this->tail_hold_until_us_ = 0;
   this->explicit_clock_hold_.store(false, std::memory_order_relaxed);
@@ -310,16 +343,22 @@ void DirectI2SAudioSink::reset_segment_crc() {
   this->dma_committed_bytes_ = 0;
 }
 
+size_t DirectI2SAudioSink::writable_bytes() const {
+  const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+  if (fb == 0)
+    return this->ring_.writable_bytes();
+  return (this->ring_.writable_bytes() / fb) * fb;
+}
+
 size_t DirectI2SAudioSink::write_frames(const uint8_t *data, size_t len) {
   if (data == nullptr || len == 0)
     return 0;
-  const size_t fb = this->wire_frame_bytes_;
+  const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
   if (fb > 0) {
     const size_t avail = (this->ring_.writable_bytes() / fb) * fb;
     if (avail == 0)
       return 0;
-    len = std::min(len, avail);
-    len = (len / fb) * fb;
+    len = (std::min(len, avail) / fb) * fb;
   }
   return this->ring_.write(data, len);
 }
@@ -328,9 +367,16 @@ void DirectI2SAudioSink::set_clock_hold(bool active) {
   this->explicit_clock_hold_.store(active, std::memory_order_relaxed);
 }
 
+void DirectI2SAudioSink::discard_queued() {
+  std::lock_guard<std::mutex> lock(this->hw_mu_);
+  this->ring_.reset();
+}
+
 void DirectI2SAudioSink::drain_queued(uint32_t timeout_ms) {
+  const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+  const size_t min_bytes = fb > 0 ? fb : 1;
   const uint64_t deadline = monotonic_micros() + static_cast<uint64_t>(timeout_ms) * 1000ULL;
-  while (this->ring_.readable_bytes() >= this->wire_frame_bytes_ && monotonic_micros() < deadline) {
+  while (this->ring_.readable_bytes() >= min_bytes && monotonic_micros() < deadline) {
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
@@ -351,7 +397,6 @@ void DirectI2SAudioSink::stop_stream(bool abort_immediately) {
   const uint32_t hold_ms =
       this->stream_cfg_.clock_hold_ms > 0 ? this->stream_cfg_.clock_hold_ms : this->cfg_.tail_clock_hold_ms;
   if (!abort_immediately && hold_ms > 0 && this->chan_enabled_) {
-    // Keep DAC PLL locked with zero-DC silence for tail clock-hold window after EOS!
     this->tail_hold_until_us_ = monotonic_micros() + static_cast<uint64_t>(hold_ms) * 1000ULL;
   } else {
     this->tail_hold_until_us_ = 0;
@@ -363,11 +408,8 @@ void DirectI2SAudioSink::stop_stream(bool abort_immediately) {
 
 uint16_t DirectI2SAudioSink::buffer_fill_permille(bool &out_xrun_since_last) {
   out_xrun_since_last = this->xrun_latched_.exchange(false, std::memory_order_relaxed);
-  const size_t denom = this->effective_target_bytes_;
-  if (denom == 0)
-    return 0;
-  const uint64_t permille = (static_cast<uint64_t>(this->ring_.readable_bytes()) * 1000ULL) / denom;
-  return static_cast<uint16_t>(std::min<uint64_t>(1000ULL, permille));
+  return compute_buffer_fill_permille(this->ring_.readable_bytes(), this->effective_target_bytes_,
+                                      this->ring_.capacity());
 }
 
 bool DirectI2SAudioSink::verify_and_reset_stream_crc(uint32_t expected_crc, uint64_t expected_bytes,
@@ -406,21 +448,22 @@ void DirectI2SAudioSink::writer_task_loop() {
     {
       std::unique_lock<std::mutex> lock(this->hw_mu_);
       if (this->chan_enabled_ && this->tx_chan_ != nullptr) {
-        const size_t fb = this->wire_frame_bytes_ > 0 ? this->wire_frame_bytes_ : 8;
-        const size_t max_read = std::min<size_t>(sizeof(this->wire_batch_buf_), kBatchFrames * fb);
-        const size_t avail = (this->ring_.readable_bytes() / fb) * fb;
+        const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+        const size_t frame_stride = fb > 0 ? fb : 8;
+        const size_t max_read = std::min<size_t>(sizeof(this->wire_batch_buf_), kBatchFrames * frame_stride);
+        const size_t avail = (this->ring_.readable_bytes() / frame_stride) * frame_stride;
 
         if (avail > 0) {
           const size_t to_read = std::min(avail, max_read);
           const size_t got = this->ring_.read(this->wire_batch_buf_, to_read);
-          const size_t frames = got / fb;
+          const size_t frames = got / frame_stride;
 
           if (frames > 0) {
             this->had_audio_in_segment_.store(true, std::memory_order_relaxed);
             {
               std::lock_guard<std::mutex> crc_lock(this->crc_mu_);
-              this->dma_crc32_ = crc32_ieee_update(this->dma_crc32_, this->wire_batch_buf_, frames * fb);
-              this->dma_committed_bytes_ += static_cast<uint64_t>(frames * fb);
+              this->dma_crc32_ = crc32_ieee_update(this->dma_crc32_, this->wire_batch_buf_, frames * frame_stride);
+              this->dma_committed_bytes_ += static_cast<uint64_t>(frames * frame_stride);
             }
 
             const size_t out_bytes = unpack_wire_frames_to_i2s(
@@ -439,10 +482,10 @@ void DirectI2SAudioSink::writer_task_loop() {
             did_work = true;
           }
         } else {
-          // Ring is empty: check explicit Clock-Hold ("SDMH"), tail Clock-Hold, or active stream XRUN!
           const uint64_t now_us = monotonic_micros();
           const bool in_explicit_hold = this->explicit_clock_hold_.load(std::memory_order_relaxed);
-          const bool in_tail_hold = (!this->stream_active_ && this->tail_hold_until_us_ > 0 && now_us < this->tail_hold_until_us_);
+          const bool in_tail_hold =
+              (!this->stream_active_ && this->tail_hold_until_us_ > 0 && now_us < this->tail_hold_until_us_);
 
           if (this->stream_active_ && !in_explicit_hold &&
               this->had_audio_in_segment_.exchange(false, std::memory_order_relaxed)) {
@@ -451,21 +494,23 @@ void DirectI2SAudioSink::writer_task_loop() {
           }
 
           if (in_explicit_hold || in_tail_hold || this->stream_active_) {
-            // Feed a short ~2 ms zero-DC silence cushion so DAC PLL stays locked cleanly without clicks!
-            size_t sil_frames = (this->current_hw_rate_ / 500u);
+            // Even-frame-aligned ~10 ms zero-DC Clock-Hold slice so 0x05/0xFA DoP parity never flips! (v0.8.7)
+            size_t sil_frames = (this->current_hw_rate_ / 100u);
             if (sil_frames < 32)
               sil_frames = 32;
             if (sil_frames > kBatchFrames)
               sil_frames = kBatchFrames;
+            sil_frames = (sil_frames + 1u) & ~size_t(1);
+            if (sil_frames > kBatchFrames)
+              sil_frames = kBatchFrames & ~size_t(1);
 
             const size_t sil_bytes =
                 fill_i2s_zero_dc_silence(this->i2s_out_buf_, sil_frames, this->current_hw_bits_,
                                          this->hw_is_native_dsd_, this->hw_is_dop_, this->dop_phase_);
             size_t bw = 0;
-            (void) i2s_channel_write(this->tx_chan_, this->i2s_out_buf_, sil_bytes, &bw, pdMS_TO_TICKS(15));
+            (void) i2s_channel_write(this->tx_chan_, this->i2s_out_buf_, sil_bytes, &bw, pdMS_TO_TICKS(20));
             did_work = true;
           } else if (!this->stream_active_ && this->tail_hold_until_us_ > 0 && now_us >= this->tail_hold_until_us_) {
-            // Tail Clock-Hold expired: mute DAC cleanly
             this->tail_hold_until_us_ = 0;
             if (this->cfg_.on_mute_changed) {
               this->cfg_.on_mute_changed(true);
@@ -548,9 +593,10 @@ bool ESPHomeSpeakerAudioSink::configure_stream(const StreamConfig &cfg, bool &ou
   this->pending_len_ = 0;
   this->pending_off_ = 0;
   this->stream_cfg_ = cfg;
-  this->wire_frame_bytes_ = wire_bytes_per_sample(cfg.wire_format) * static_cast<size_t>(cfg.channels);
+  const size_t fb = wire_bytes_per_sample(cfg.wire_format) * static_cast<size_t>(cfg.channels);
+  this->wire_frame_bytes_.store(fb > 0 ? fb : 4, std::memory_order_relaxed);
   this->effective_target_bytes_ =
-      compute_target_bytes(cfg.sample_rate, this->wire_frame_bytes_, this->target_buffer_ms_, this->ring_.capacity());
+      compute_target_bytes(cfg.sample_rate, fb > 0 ? fb : 4, this->target_buffer_ms_, this->ring_.capacity());
 
   const uint8_t bits = static_cast<uint8_t>(wire_bytes_per_sample(cfg.wire_format) * 8u);
   detail::speaker_set_info_compat(this->speaker_, bits, static_cast<uint8_t>(cfg.channels), cfg.sample_rate, 0);
@@ -565,17 +611,32 @@ void ESPHomeSpeakerAudioSink::reset_segment_crc() {
   this->dma_committed_bytes_ = 0;
 }
 
+size_t ESPHomeSpeakerAudioSink::writable_bytes() const {
+  const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+  if (fb == 0)
+    return this->ring_.writable_bytes();
+  return (this->ring_.writable_bytes() / fb) * fb;
+}
+
 size_t ESPHomeSpeakerAudioSink::write_frames(const uint8_t *data, size_t len) {
-  const size_t fb = this->wire_frame_bytes_ > 0 ? this->wire_frame_bytes_ : 4;
-  const size_t avail = (this->ring_.writable_bytes() / fb) * fb;
+  const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+  const size_t stride = fb > 0 ? fb : 4;
+  const size_t avail = (this->ring_.writable_bytes() / stride) * stride;
   if (avail == 0)
     return 0;
-  len = (std::min(len, avail) / fb) * fb;
+  len = (std::min(len, avail) / stride) * stride;
   return this->ring_.write(data, len);
 }
 
 void ESPHomeSpeakerAudioSink::set_clock_hold(bool active) {
   this->explicit_clock_hold_.store(active, std::memory_order_relaxed);
+}
+
+void ESPHomeSpeakerAudioSink::discard_queued() {
+  std::lock_guard<std::mutex> lock(this->mu_);
+  this->ring_.reset();
+  this->pending_len_ = 0;
+  this->pending_off_ = 0;
 }
 
 void ESPHomeSpeakerAudioSink::drain_queued(uint32_t timeout_ms) {
@@ -603,10 +664,8 @@ void ESPHomeSpeakerAudioSink::stop_stream(bool abort_immediately) {
 
 uint16_t ESPHomeSpeakerAudioSink::buffer_fill_permille(bool &out_xrun_since_last) {
   out_xrun_since_last = this->xrun_latched_.exchange(false, std::memory_order_relaxed);
-  if (this->effective_target_bytes_ == 0)
-    return 0;
-  const uint64_t p = (static_cast<uint64_t>(this->ring_.readable_bytes()) * 1000ULL) / this->effective_target_bytes_;
-  return static_cast<uint16_t>(std::min<uint64_t>(1000ULL, p));
+  return compute_buffer_fill_permille(this->ring_.readable_bytes(), this->effective_target_bytes_,
+                                      this->ring_.capacity());
 }
 
 bool ESPHomeSpeakerAudioSink::verify_and_reset_stream_crc(uint32_t expected_crc, uint64_t expected_bytes,
@@ -645,8 +704,9 @@ void ESPHomeSpeakerAudioSink::feeder_task_loop() {
       std::lock_guard<std::mutex> lock(this->mu_);
       if (this->active_ && this->speaker_ != nullptr) {
         if (this->pending_len_ == 0) {
-          const size_t fb = this->wire_frame_bytes_ > 0 ? this->wire_frame_bytes_ : 4;
-          const size_t max_chunk = (sizeof(this->feed_buf_) / fb) * fb;
+          const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+          const size_t stride = fb > 0 ? fb : 4;
+          const size_t max_chunk = (sizeof(this->feed_buf_) / stride) * stride;
           const size_t got = this->ring_.read(this->feed_buf_, max_chunk);
           if (got > 0) {
             this->pending_len_ = got;

@@ -72,6 +72,7 @@ class SDMLinkComponent : public Component {
   void set_slot_bit_width(uint8_t bits) { this->slot_bit_width_ = bits; }
   void set_mclk_multiple(uint16_t mult) { this->mclk_multiple_ = mult; }
   void set_use_apll(bool use_apll) { this->use_apll_ = use_apll; }
+  void set_framing_primer(bool enable) { this->framing_primer_ = enable; }
   void set_dma_desc_num(uint32_t n) { this->dma_desc_num_ = n; }
   void set_dma_frame_num(uint32_t n) { this->dma_frame_num_ = n; }
 
@@ -154,6 +155,7 @@ class SDMLinkComponent : public Component {
   uint8_t slot_bit_width_{32};
   uint16_t mclk_multiple_{256};
   bool use_apll_{true};
+  bool framing_primer_{true};
   uint32_t dma_desc_num_{8};
   uint32_t dma_frame_num_{256};
 

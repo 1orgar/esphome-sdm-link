@@ -12,9 +12,9 @@ substitutions:
   sdm_dout_pin: GPIO17
   sdm_max_pcm_rate: "384000"
   sdm_max_dsd_multiplier: "128"
-  sdm_buffer_size: "262144"
+  sdm_buffer_size: "524288"
   sdm_target_buffer_ms: "110"
-  sdm_reorder_slots: "64"
+  sdm_reorder_slots: "256"
   sdm_clock_hold_ms: "5000"
 
 external_components:

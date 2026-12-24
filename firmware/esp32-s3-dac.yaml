@@ -11,7 +11,7 @@ esphome:
   name_add_mac_suffix: true
   project:
     name: sdm_lab.sdm_link_esp32s3
-    version: "0.1.0"
+    version: "0.2.0"
 
 esp32:
   board: esp32-s3-devkitc-1
