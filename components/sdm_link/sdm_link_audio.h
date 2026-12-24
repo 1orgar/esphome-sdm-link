@@ -40,7 +40,7 @@ enum class I2SCommFormat : uint8_t {
 };
 
 // ============================================================================
-// Portable Clock-Grid, Framing Primer & Buffer Fill Helpers (sdm-ctl v0.8.7)
+// Portable Clock-Grid, Framing Primer & Buffer Fill Helpers (sdm-ctl v0.8.8)
 // ============================================================================
 
 inline bool is_48k_clock_family(uint32_t rate) {
@@ -285,6 +285,87 @@ inline size_t fill_i2s_zero_dc_silence(uint8_t *dst, size_t num_hw_frames, uint8
   return total_bytes;
 }
 
+// Generates `num_frames` of wire-format clickless zero-DC silence (PCM 0x00, Native DSD 0x69,
+// or FlagDoP S32_LE alternating 0x05696900 / 0xFA696900).
+inline size_t fill_wire_zero_dc_silence(uint8_t *dst, size_t num_frames, uint16_t wire_fmt, uint16_t channels,
+                                        bool is_dsd, bool is_dop, bool &dop_phase) {
+  const size_t bps = wire_bytes_per_sample(wire_fmt);
+  const size_t frame_bytes = (bps > 0 ? bps : 4) * static_cast<size_t>(channels > 0 ? channels : 2);
+  const size_t total_bytes = num_frames * frame_bytes;
+  if (is_dop && wire_fmt == WIRE_FMT_S32_LE && channels > 0) {
+    uint8_t *out = dst;
+    for (size_t f = 0; f < num_frames; ++f) {
+      const uint8_t marker = dop_phase ? 0xFAu : 0x05u;
+      dop_phase = !dop_phase;
+      for (uint16_t ch = 0; ch < channels; ++ch) {
+        out[0] = 0x00;
+        out[1] = 0x69;
+        out[2] = 0x69;
+        out[3] = marker;
+        out += 4;
+      }
+    }
+    return total_bytes;
+  }
+  const bool native_dsd = is_dsd || wire_fmt == WIRE_FMT_DSD_U32_BE || wire_fmt == WIRE_FMT_DSD_U32_LE;
+  std::memset(dst, native_dsd ? 0x69 : 0x00, total_bytes);
+  return total_bytes;
+}
+
+// ============================================================================
+// Clock-Hold Zero-DC Silence Ceiling & Pacer (sdm-ctl v0.8.8 Fix 5 Parity)
+// Caps buffered synthetic Clock-Hold ("SDMH") silence at <= 175 ms (7 x 25 ms)
+// so downstream DMA / Speaker / pipe buffers never bloat with dead silence.
+// ============================================================================
+static constexpr uint32_t kMaxClockHoldSilenceMs = 175;
+static constexpr uint64_t kMaxClockHoldSilenceLeadUs = 175000ULL;
+
+inline size_t clock_hold_silence_chunk_bytes(uint32_t sample_rate, size_t frame_bytes) {
+  if (frame_bytes == 0)
+    frame_bytes = 8;
+  size_t frames = static_cast<size_t>(sample_rate / 40u);  // 25 ms slice
+  if (frames < 64)
+    frames = 64;
+  if ((frames & 1u) != 0)
+    frames++;  // Even frame count preserves 0x05/0xFA DoP parity
+  return frames * frame_bytes;
+}
+
+inline size_t max_clock_hold_buffered_bytes(uint32_t sample_rate, size_t frame_bytes) {
+  return clock_hold_silence_chunk_bytes(sample_rate, frame_bytes) * 7u;  // ~175 ms ceiling (7 x 25 ms)
+}
+
+struct ClockHoldPacer {
+  uint64_t cursor_us{0};
+
+  void reset() { this->cursor_us = 0; }
+
+  uint64_t lead_us(uint64_t now_us) const {
+    return (this->cursor_us > now_us) ? (this->cursor_us - now_us) : 0ULL;
+  }
+
+  bool can_inject(uint64_t now_us, size_t downstream_buffered_bytes = 0, size_t max_hold_bytes = 0) const {
+    if (max_hold_bytes > 0 && downstream_buffered_bytes >= max_hold_bytes) {
+      return false;
+    }
+    return this->lead_us(now_us) < kMaxClockHoldSilenceLeadUs;
+  }
+
+  // Advance pacer cursor by `frames` at `sample_rate` (with 2% fast-crystal tolerance so
+  // non-APLL integer dividers like ESP32-C6 @ 44.1 kHz never underrun during long holds).
+  void record_injected_frames(uint64_t now_us, size_t frames, uint32_t sample_rate) {
+    if (frames == 0 || sample_rate == 0)
+      return;
+    if (this->cursor_us < now_us) {
+      this->cursor_us = now_us;
+    }
+    uint64_t dur_us = (static_cast<uint64_t>(frames) * 980000ULL) / static_cast<uint64_t>(sample_rate);
+    if (dur_us == 0)
+      dur_us = 1;
+    this->cursor_us += dur_us;
+  }
+};
+
 #ifdef USE_ESP32
 
 // ============================================================================
@@ -366,6 +447,7 @@ class DirectI2SAudioSink final : public AudioSink {
 
   mutable std::mutex hw_mu_;
   StreamConfig stream_cfg_{};
+  uint64_t active_gen_{1};
   bool stream_active_{false};
   bool pack_to_dop_{false};
   bool hw_is_native_dsd_{false};
@@ -374,6 +456,7 @@ class DirectI2SAudioSink final : public AudioSink {
   std::atomic<size_t> wire_frame_bytes_{8};
   size_t effective_target_bytes_{32768};
   uint64_t tail_hold_until_us_{0};
+  ClockHoldPacer silence_pacer_{};
 
   std::atomic<bool> explicit_clock_hold_{false};
   std::atomic<bool> had_audio_in_segment_{false};
@@ -460,11 +543,14 @@ class ESPHomeSpeakerAudioSink final : public AudioSink {
 
   mutable std::mutex mu_;
   StreamConfig stream_cfg_{};
+  uint64_t active_gen_{1};
   bool active_{false};
+  bool dop_phase_{false};
   uint32_t max_pcm_rate_{192000};
   uint32_t target_buffer_ms_{100};
   std::atomic<size_t> wire_frame_bytes_{8};
   size_t effective_target_bytes_{32768};
+  ClockHoldPacer silence_pacer_{};
 
   std::atomic<bool> explicit_clock_hold_{false};
   std::atomic<bool> xrun_latched_{false};
@@ -477,6 +563,7 @@ class ESPHomeSpeakerAudioSink final : public AudioSink {
   uint8_t feed_buf_[1536]{};
   size_t pending_len_{0};
   size_t pending_off_{0};
+  bool pending_is_silence_{false};
 };
 
 #endif  // USE_SDM_LINK_SPEAKER

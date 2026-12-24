@@ -13,7 +13,7 @@ namespace sdm_link {
 
 // ============================================================================
 // SDM-Link v1 (draft-sholokhov-sdmlink-00 / IANA "sdmlink" tcp+udp) Constants
-// Synced with canonical reference implementation sdm-ctl v0.8.7
+// Synced with canonical reference implementation sdm-ctl v0.8.8
 // ============================================================================
 
 static constexpr char kMagicSession[4] = {'S', 'D', 'M', 'L'};
@@ -161,7 +161,9 @@ void encode_ack_packet(uint8_t out_raw[kAckPacketBytes], const AckPacket &ack);
 
 // ============================================================================
 // Lock-Free Single-Producer Single-Consumer (SPSC) Byte Ring Buffer
-// Connects ProtocolTask (producer) -> AudioWriterTask (consumer) with 0 locks
+// Connects ProtocolTask (producer) -> AudioWriterTask (consumer) with 0 locks.
+// Generation-guarded (sdm-ctl v0.8.8 Fix 4 parity): stale readers or late
+// close/abort calls from a superseded segment generation are strict no-ops.
 // ============================================================================
 class SPSCAudioRing {
  public:
@@ -175,6 +177,15 @@ class SPSCAudioRing {
   void clear_from_producer();
   void reset();
 
+  // Claim a fresh segment generation (resets head/tail, clears aborted flag, increments generation >= 1).
+  uint64_t claim_generation();
+
+  // Abort & discard queued bytes ONLY if current ring generation matches expected_gen (0 = unconditional).
+  void abort_generation(uint64_t expected_gen);
+
+  uint64_t generation() const { return this->gen_.load(std::memory_order_acquire); }
+  bool is_aborted() const { return this->aborted_.load(std::memory_order_acquire); }
+
   size_t capacity() const { return this->capacity_; }
   bool using_psram() const { return this->in_psram_; }
 
@@ -186,6 +197,7 @@ class SPSCAudioRing {
 
   // Consumer API (AudioWriterTask only)
   size_t read(uint8_t *dst, size_t max_len);
+  size_t read_gen(uint64_t expected_gen, uint8_t *dst, size_t max_len, bool *out_closed = nullptr);
   void discard_all_from_consumer();
 
  private:
@@ -194,8 +206,60 @@ class SPSCAudioRing {
   size_t mask_{0};
   bool in_psram_{false};
   bool custom_alloc_{false};
-  alignas(64) std::atomic<size_t> head_{0};  // Written by producer
-  alignas(64) std::atomic<size_t> tail_{0};  // Written by consumer
+  alignas(64) std::atomic<size_t> head_{0};      // Written by producer
+  alignas(64) std::atomic<size_t> tail_{0};      // Written by consumer
+  alignas(64) std::atomic<uint64_t> gen_{1};     // Monotonic segment generation (>= 1)
+  std::atomic<bool> aborted_{false};             // Aborted flag for current generation
+};
+
+// Generation-bound consumer handle for SPSCAudioRing (mirrors sdm-ctl v0.8.8 reusablePipeReader):
+// guarantees that a late close() or stale read() after a same-track "SDMR" switch can never
+// abort or steal bytes from a newly claimed segment generation.
+class SPSCRingReader {
+ public:
+  SPSCRingReader() = default;
+  explicit SPSCRingReader(SPSCAudioRing *ring)
+      : ring_(ring), gen_(ring != nullptr ? ring->generation() : 0), released_(false) {}
+
+  SPSCRingReader(const SPSCRingReader &) = delete;
+  SPSCRingReader &operator=(const SPSCRingReader &) = delete;
+
+  uint64_t generation() const { return this->gen_; }
+  bool is_released() const { return this->released_.load(std::memory_order_acquire); }
+
+  size_t read(uint8_t *dst, size_t max_len, bool *out_closed = nullptr) {
+    if (this->released_.load(std::memory_order_acquire) || this->ring_ == nullptr) {
+      if (out_closed != nullptr)
+        *out_closed = true;
+      return 0;
+    }
+    bool closed = false;
+    const size_t n = this->ring_->read_gen(this->gen_, dst, max_len, &closed);
+    if (closed) {
+      this->released_.store(true, std::memory_order_release);
+    }
+    if (out_closed != nullptr)
+      *out_closed = closed;
+    return n;
+  }
+
+  // Strictly idempotent & generation-guarded: only aborts the ring if this reader has not
+  // already been released AND the ring is still on `this->gen_`.
+  void close() {
+    bool expected = false;
+    if (this->released_.compare_exchange_strong(expected, true, std::memory_order_acq_rel) &&
+        this->ring_ != nullptr) {
+      this->ring_->abort_generation(this->gen_);
+    }
+  }
+
+  // Mark reader finished on graceful drain/EOF so subsequent late close() is a no-op.
+  void release_on_eof() { this->released_.store(true, std::memory_order_release); }
+
+ private:
+  SPSCAudioRing *ring_{nullptr};
+  uint64_t gen_{0};
+  std::atomic<bool> released_{false};
 };
 
 // ============================================================================
@@ -483,6 +547,7 @@ class SDMLinkServer {
   float smoothed_fill_permille_{-1.0f};
 
   bool clock_hold_active_{false};
+  uint32_t clock_hold_seq_{0};
   uint64_t clock_hold_until_us_{0};
   uint64_t last_beacon_us_{0};
   uint64_t last_ssdp_alive_us_{0};

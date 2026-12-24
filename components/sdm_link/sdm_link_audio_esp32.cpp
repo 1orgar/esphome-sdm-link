@@ -272,23 +272,27 @@ bool DirectI2SAudioSink::configure_stream(const StreamConfig &cfg, bool &out_gap
 
   std::lock_guard<std::mutex> lock(this->hw_mu_);
 
-  const uint32_t prev_rate = this->current_hw_rate_;
-  const bool prev_dsd_or_dop = this->hw_is_native_dsd_ || this->hw_is_dop_;
+  const bool clock_was_live = this->chan_initialized_ && this->chan_enabled_;
+  const uint32_t prev_rate = clock_was_live ? this->current_hw_rate_ : 0;
+  const bool prev_dsd_or_dop = clock_was_live && (this->hw_is_native_dsd_ || this->hw_is_dop_);
   const bool new_dsd_or_dop = hw_native_dsd || hw_dop;
   const bool mode_changed = (this->hw_is_native_dsd_ != hw_native_dsd) || (this->hw_is_dop_ != hw_dop);
-  const bool clock_matches = this->chan_initialized_ && this->chan_enabled_ && (this->current_hw_rate_ == hw_rate) &&
-                             (this->current_hw_bits_ == hw_bits) && !mode_changed;
+  const bool clock_matches =
+      clock_was_live && (this->current_hw_rate_ == hw_rate) && (this->current_hw_bits_ == hw_bits) && !mode_changed;
 
   if (clock_matches) {
     out_gapless = true;
+    if (this->ring_.is_aborted()) {
+      this->active_gen_ = this->ring_.claim_generation();
+    }
   } else {
     out_gapless = false;
     if (this->cfg_.on_mute_changed) {
       this->cfg_.on_mute_changed(true);
     }
-    this->ring_.reset();
+    this->active_gen_ = this->ring_.claim_generation();
 
-    // Cold-start & cross-grid / >=352.8 kHz / DSD base-rate I2S framing primer (sdm-ctl v0.8.7 parity):
+    // Cold-start & cross-grid / >=352.8 kHz / DSD base-rate I2S framing primer (sdm-ctl v0.8.8 parity):
     // clocks 20 ms of base-rate (44.1 / 48.0 kHz) 32-bit zero-DC PCM silence so external AKM/ESS DAC
     // MCLK/BCLK dividers & DoP state machines reset cleanly before locking target clock!
     if (this->cfg_.framing_primer && needs_base_rate_i2s_primer(prev_dsd_or_dop, prev_rate, new_dsd_or_dop, hw_rate)) {
@@ -315,6 +319,12 @@ bool DirectI2SAudioSink::configure_stream(const StreamConfig &cfg, bool &out_gap
     this->write_priming_silence_locked(hw_rate, hw_bits, hw_native_dsd, hw_dop, 15);
   }
 
+  {
+    std::lock_guard<std::mutex> crc_lock(this->crc_mu_);
+    this->dma_crc32_ = 0;
+    this->dma_committed_bytes_ = 0;
+  }
+
   this->stream_cfg_ = cfg;
   this->pack_to_dop_ = pack_dop;
   this->hw_is_native_dsd_ = hw_native_dsd;
@@ -325,11 +335,12 @@ bool DirectI2SAudioSink::configure_stream(const StreamConfig &cfg, bool &out_gap
   this->wire_frame_bytes_.store(fb, std::memory_order_relaxed);
   this->effective_target_bytes_ =
       compute_target_bytes(cfg.sample_rate, fb, this->cfg_.target_buffer_ms, this->ring_.capacity());
+  this->silence_pacer_.reset();
   this->stream_active_ = true;
   this->tail_hold_until_us_ = 0;
-  this->explicit_clock_hold_.store(false, std::memory_order_relaxed);
-  this->had_audio_in_segment_.store(false, std::memory_order_relaxed);
-  this->xrun_latched_.store(false, std::memory_order_relaxed);
+  this->explicit_clock_hold_.store(false, std::memory_order_release);
+  this->had_audio_in_segment_.store(false, std::memory_order_release);
+  this->xrun_latched_.store(false, std::memory_order_release);
 
   if (this->cfg_.on_mute_changed) {
     this->cfg_.on_mute_changed(false);
@@ -364,12 +375,19 @@ size_t DirectI2SAudioSink::write_frames(const uint8_t *data, size_t len) {
 }
 
 void DirectI2SAudioSink::set_clock_hold(bool active) {
-  this->explicit_clock_hold_.store(active, std::memory_order_relaxed);
+  this->explicit_clock_hold_.store(active, std::memory_order_release);
 }
 
 void DirectI2SAudioSink::discard_queued() {
   std::lock_guard<std::mutex> lock(this->hw_mu_);
-  this->ring_.reset();
+  // Atomically abort current ring generation and quiesce background writer task so no false
+  // XRUN or stale-rate silence write can fire between discard_queued() and configure_stream()! (Fix 4)
+  this->ring_.abort_generation(this->active_gen_);
+  this->stream_active_ = false;
+  this->tail_hold_until_us_ = 0;
+  this->explicit_clock_hold_.store(false, std::memory_order_release);
+  this->had_audio_in_segment_.store(false, std::memory_order_release);
+  this->silence_pacer_.reset();
 }
 
 void DirectI2SAudioSink::drain_queued(uint32_t timeout_ms) {
@@ -388,11 +406,12 @@ void DirectI2SAudioSink::stop_stream(bool abort_immediately) {
 
   std::lock_guard<std::mutex> lock(this->hw_mu_);
   if (abort_immediately) {
-    this->ring_.reset();
+    this->ring_.abort_generation(this->active_gen_);
   }
   this->stream_active_ = false;
-  this->explicit_clock_hold_.store(false, std::memory_order_relaxed);
-  this->had_audio_in_segment_.store(false, std::memory_order_relaxed);
+  this->explicit_clock_hold_.store(false, std::memory_order_release);
+  this->had_audio_in_segment_.store(false, std::memory_order_release);
+  this->silence_pacer_.reset();
 
   const uint32_t hold_ms =
       this->stream_cfg_.clock_hold_ms > 0 ? this->stream_cfg_.clock_hold_ms : this->cfg_.tail_clock_hold_ms;
@@ -403,6 +422,13 @@ void DirectI2SAudioSink::stop_stream(bool abort_immediately) {
     if (this->cfg_.on_mute_changed) {
       this->cfg_.on_mute_changed(true);
     }
+    if (this->tx_chan_ != nullptr && this->chan_enabled_) {
+      (void) i2s_channel_disable(this->tx_chan_);
+      this->chan_enabled_ = false;
+    }
+    this->current_hw_rate_ = 0;
+    this->hw_is_native_dsd_ = false;
+    this->hw_is_dop_ = false;
   }
 }
 
@@ -455,10 +481,11 @@ void DirectI2SAudioSink::writer_task_loop() {
 
         if (avail > 0) {
           const size_t to_read = std::min(avail, max_read);
-          const size_t got = this->ring_.read(this->wire_batch_buf_, to_read);
+          const size_t got = this->ring_.read_gen(this->active_gen_, this->wire_batch_buf_, to_read);
           const size_t frames = got / frame_stride;
 
           if (frames > 0) {
+            this->silence_pacer_.reset();
             this->had_audio_in_segment_.store(true, std::memory_order_relaxed);
             {
               std::lock_guard<std::mutex> crc_lock(this->crc_mu_);
@@ -483,40 +510,53 @@ void DirectI2SAudioSink::writer_task_loop() {
           }
         } else {
           const uint64_t now_us = monotonic_micros();
-          const bool in_explicit_hold = this->explicit_clock_hold_.load(std::memory_order_relaxed);
+          const bool in_explicit_hold = this->explicit_clock_hold_.load(std::memory_order_acquire);
           const bool in_tail_hold =
               (!this->stream_active_ && this->tail_hold_until_us_ > 0 && now_us < this->tail_hold_until_us_);
 
           if (this->stream_active_ && !in_explicit_hold &&
-              this->had_audio_in_segment_.exchange(false, std::memory_order_relaxed)) {
-            this->xrun_latched_.store(true, std::memory_order_relaxed);
+              this->had_audio_in_segment_.exchange(false, std::memory_order_acq_rel)) {
+            this->xrun_latched_.store(true, std::memory_order_release);
             this->total_xruns_.fetch_add(1, std::memory_order_relaxed);
           }
 
           if (in_explicit_hold || in_tail_hold || this->stream_active_) {
-            // Even-frame-aligned ~10 ms zero-DC Clock-Hold slice so 0x05/0xFA DoP parity never flips! (v0.8.7)
-            size_t sil_frames = (this->current_hw_rate_ / 100u);
-            if (sil_frames < 32)
-              sil_frames = 32;
-            if (sil_frames > kBatchFrames)
-              sil_frames = kBatchFrames;
-            sil_frames = (sil_frames + 1u) & ~size_t(1);
-            if (sil_frames > kBatchFrames)
-              sil_frames = kBatchFrames & ~size_t(1);
+            // Enforce ~175 ms Clock-Hold silence ceiling (sdm-ctl v0.8.8 Fix 5) so oversized DMA pools
+            // never pre-fill hundreds of milliseconds of dead silence ahead of real-time!
+            if (this->silence_pacer_.can_inject(now_us)) {
+              size_t sil_frames = (this->current_hw_rate_ / 100u);  // ~10 ms slice
+              if (sil_frames < 32)
+                sil_frames = 32;
+              if (sil_frames > kBatchFrames)
+                sil_frames = kBatchFrames;
+              sil_frames = (sil_frames + 1u) & ~size_t(1);  // Even frame count preserves 0x05/0xFA DoP parity
+              if (sil_frames > kBatchFrames)
+                sil_frames = kBatchFrames & ~size_t(1);
 
-            const size_t sil_bytes =
-                fill_i2s_zero_dc_silence(this->i2s_out_buf_, sil_frames, this->current_hw_bits_,
-                                         this->hw_is_native_dsd_, this->hw_is_dop_, this->dop_phase_);
-            size_t bw = 0;
-            (void) i2s_channel_write(this->tx_chan_, this->i2s_out_buf_, sil_bytes, &bw, pdMS_TO_TICKS(20));
-            did_work = true;
+              const size_t sil_bytes =
+                  fill_i2s_zero_dc_silence(this->i2s_out_buf_, sil_frames, this->current_hw_bits_,
+                                           this->hw_is_native_dsd_, this->hw_is_dop_, this->dop_phase_);
+              size_t bw = 0;
+              (void) i2s_channel_write(this->tx_chan_, this->i2s_out_buf_, sil_bytes, &bw, pdMS_TO_TICKS(20));
+              const size_t hw_frame_bytes = (this->current_hw_bits_ == 16) ? 4u : 8u;
+              const size_t written_frames = bw / hw_frame_bytes;
+              if (this->hw_is_dop_ && (((sil_frames - written_frames) & 1u) != 0)) {
+                this->dop_phase_ = !this->dop_phase_;  // Reconcile DoP parity on partial DMA write
+              }
+              this->silence_pacer_.record_injected_frames(now_us, written_frames, this->current_hw_rate_);
+              did_work = written_frames > 0;
+            }
           } else if (!this->stream_active_ && this->tail_hold_until_us_ > 0 && now_us >= this->tail_hold_until_us_) {
             this->tail_hold_until_us_ = 0;
+            this->silence_pacer_.reset();
             if (this->cfg_.on_mute_changed) {
               this->cfg_.on_mute_changed(true);
             }
             (void) i2s_channel_disable(this->tx_chan_);
             this->chan_enabled_ = false;
+            this->current_hw_rate_ = 0;
+            this->hw_is_native_dsd_ = false;
+            this->hw_is_dop_ = false;
           }
         }
       }
@@ -585,13 +625,25 @@ bool ESPHomeSpeakerAudioSink::configure_stream(const StreamConfig &cfg, bool &ou
   std::lock_guard<std::mutex> lock(this->mu_);
   if (this->active_ && this->stream_cfg_.matches_hardware(cfg)) {
     out_gapless = true;
+    if (this->ring_.is_aborted()) {
+      this->active_gen_ = this->ring_.claim_generation();
+    }
     return true;
   }
 
   out_gapless = false;
-  this->ring_.reset();
+  this->active_gen_ = this->ring_.claim_generation();
   this->pending_len_ = 0;
   this->pending_off_ = 0;
+  this->pending_is_silence_ = false;
+  this->dop_phase_ = false;
+  this->silence_pacer_.reset();
+  this->explicit_clock_hold_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> crc_lock(this->crc_mu_);
+    this->dma_crc32_ = 0;
+    this->dma_committed_bytes_ = 0;
+  }
   this->stream_cfg_ = cfg;
   const size_t fb = wire_bytes_per_sample(cfg.wire_format) * static_cast<size_t>(cfg.channels);
   this->wire_frame_bytes_.store(fb > 0 ? fb : 4, std::memory_order_relaxed);
@@ -629,19 +681,24 @@ size_t ESPHomeSpeakerAudioSink::write_frames(const uint8_t *data, size_t len) {
 }
 
 void ESPHomeSpeakerAudioSink::set_clock_hold(bool active) {
-  this->explicit_clock_hold_.store(active, std::memory_order_relaxed);
+  this->explicit_clock_hold_.store(active, std::memory_order_release);
 }
 
 void ESPHomeSpeakerAudioSink::discard_queued() {
   std::lock_guard<std::mutex> lock(this->mu_);
-  this->ring_.reset();
+  this->ring_.abort_generation(this->active_gen_);
+  this->active_ = false;
+  this->explicit_clock_hold_.store(false, std::memory_order_release);
   this->pending_len_ = 0;
   this->pending_off_ = 0;
+  this->pending_is_silence_ = false;
+  this->silence_pacer_.reset();
 }
 
 void ESPHomeSpeakerAudioSink::drain_queued(uint32_t timeout_ms) {
   const uint64_t deadline = monotonic_micros() + static_cast<uint64_t>(timeout_ms) * 1000ULL;
-  while ((this->ring_.readable_bytes() > 0 || this->pending_len_ > 0) && monotonic_micros() < deadline) {
+  while ((this->ring_.readable_bytes() > 0 || (this->pending_len_ > 0 && !this->pending_is_silence_)) &&
+         monotonic_micros() < deadline) {
     vTaskDelay(pdMS_TO_TICKS(2));
   }
 }
@@ -651,12 +708,14 @@ void ESPHomeSpeakerAudioSink::stop_stream(bool abort_immediately) {
     this->drain_queued(150);
   std::lock_guard<std::mutex> lock(this->mu_);
   if (abort_immediately) {
-    this->ring_.reset();
+    this->ring_.abort_generation(this->active_gen_);
     this->pending_len_ = 0;
     this->pending_off_ = 0;
+    this->pending_is_silence_ = false;
   }
   this->active_ = false;
-  this->explicit_clock_hold_.store(false, std::memory_order_relaxed);
+  this->explicit_clock_hold_.store(false, std::memory_order_release);
+  this->silence_pacer_.reset();
   if (this->speaker_ != nullptr) {
     this->speaker_->finish();
   }
@@ -703,27 +762,63 @@ void ESPHomeSpeakerAudioSink::feeder_task_loop() {
     {
       std::lock_guard<std::mutex> lock(this->mu_);
       if (this->active_ && this->speaker_ != nullptr) {
+        const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
+        const size_t stride = fb > 0 ? fb : 4;
+        const size_t max_chunk = (sizeof(this->feed_buf_) / stride) * stride;
+
+        // If real audio arrives while a synthetic Clock-Hold silence slice is partially queued,
+        // drop any frame-aligned unwritten silence tail so real audio resumes with minimal latency.
+        if (this->pending_is_silence_ && this->ring_.readable_bytes() >= stride &&
+            (this->pending_off_ % stride) == 0) {
+          this->pending_len_ = 0;
+          this->pending_off_ = 0;
+          this->pending_is_silence_ = false;
+        }
+
         if (this->pending_len_ == 0) {
-          const size_t fb = this->wire_frame_bytes_.load(std::memory_order_relaxed);
-          const size_t stride = fb > 0 ? fb : 4;
-          const size_t max_chunk = (sizeof(this->feed_buf_) / stride) * stride;
-          const size_t got = this->ring_.read(this->feed_buf_, max_chunk);
+          const size_t got = this->ring_.read_gen(this->active_gen_, this->feed_buf_, max_chunk);
           if (got > 0) {
             this->pending_len_ = got;
             this->pending_off_ = 0;
+            this->pending_is_silence_ = false;
+            this->silence_pacer_.reset();
             std::lock_guard<std::mutex> crc_lock(this->crc_mu_);
             this->dma_crc32_ = crc32_ieee_update(this->dma_crc32_, this->feed_buf_, got);
             this->dma_committed_bytes_ += got;
+          } else if (this->explicit_clock_hold_.load(std::memory_order_acquire)) {
+            // Bounded "SDMH" Clock-Hold silence for ESPHome speaker pipeline (<= 175 ms ceiling, Fix 5)
+            const uint64_t now_us = monotonic_micros();
+            if (this->silence_pacer_.can_inject(now_us)) {
+              const size_t max_frames = (max_chunk / stride) & ~size_t(1);
+              size_t sil_frames = (this->stream_cfg_.sample_rate / 100u);  // ~10 ms slice
+              if (sil_frames < 16)
+                sil_frames = 16;
+              sil_frames = (sil_frames + 1u) & ~size_t(1);
+              if (max_frames >= 2 && sil_frames > max_frames)
+                sil_frames = max_frames;
+              if (sil_frames >= 2) {
+                this->pending_len_ = fill_wire_zero_dc_silence(
+                    this->feed_buf_, sil_frames, this->stream_cfg_.wire_format, this->stream_cfg_.channels,
+                    this->stream_cfg_.is_dsd, this->stream_cfg_.is_dop, this->dop_phase_);
+                this->pending_off_ = 0;
+                this->pending_is_silence_ = true;
+              }
+            }
           }
         }
         if (this->pending_len_ > 0) {
           const size_t rem = this->pending_len_ - this->pending_off_;
           const size_t consumed =
               detail::speaker_play_compat(this->speaker_, this->feed_buf_ + this->pending_off_, rem, 0);
+          if (this->pending_is_silence_ && consumed > 0) {
+            this->silence_pacer_.record_injected_frames(monotonic_micros(), consumed / stride,
+                                                        this->stream_cfg_.sample_rate);
+          }
           this->pending_off_ += consumed;
           if (this->pending_off_ >= this->pending_len_) {
             this->pending_len_ = 0;
             this->pending_off_ = 0;
+            this->pending_is_silence_ = false;
           }
           did_work = consumed > 0;
         }

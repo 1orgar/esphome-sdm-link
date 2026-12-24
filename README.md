@@ -3,7 +3,7 @@
 [![CI](https://github.com/1orgar/esphome-sdm-link/actions/workflows/ci.yml/badge.svg)](https://github.com/1orgar/esphome-sdm-link/actions/workflows/ci.yml)
 [![Release Firmware](https://github.com/1orgar/esphome-sdm-link/actions/workflows/release.yml/badge.svg)](https://github.com/1orgar/esphome-sdm-link/actions/workflows/release.yml)
 
-Native bit-perfect **[`SDM-Link v1`](https://sdm-lab.org/spec/)** ([IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/), official IANA service **`sdmlink`** `tcp`/`udp` `[IANA #1499563]`) isochronous network audio receiver external component for **ESP32 / ESP32-S3 / ESP32-P4 / ESP32-C6** microcontrollers running **ESPHome** (ESP-IDF ≥ 5.0, synced with **`sdm-ctl v0.8.7`**).
+Native bit-perfect **[`SDM-Link v1`](https://sdm-lab.org/spec/)** ([IETF `draft-sholokhov-sdmlink-00`](https://datatracker.ietf.org/doc/draft-sholokhov-sdmlink/), official IANA service **`sdmlink`** `tcp`/`udp` `[IANA #1499563]`) isochronous network audio receiver external component for **ESP32 / ESP32-S3 / ESP32-P4 / ESP32-C6** microcontrollers running **ESPHome** (ESP-IDF ≥ 5.0, synced with **`sdm-ctl v0.8.8`**).
 
 Turns an ESP32 board paired with an external I²S DAC (`PCM5102A`, `ES9038Q2M`, `AK4493`, `CS43131`, `MAX98357A`, etc.) into a low-noise, DAC-asynchronous network audio endpoint with native **Home Assistant** telemetry and controls — passing all **7 / 7 RFC conformance checks** (`sdm-ctl --verify-sdm-link`).
 
@@ -14,8 +14,8 @@ Turns an ESP32 board paired with an external I²S DAC (`PCM5102A`, `ES9038Q2M`, 
 - **Full `SDM-Link v1` Wire Protocol Stack (`:49153/tcp+udp`)**
   - **Mode A (`FlagUDPIso = 0x08`)** — MTU-locked `1360 B` isochronous UDP datagrams (`16 B` `"SU"` header + `1344 B` frame-aligned payload), **DSCP `EF (0xB8)`** socket QoS, zero-allocation O(1) sequence reorder ring with coalesced **`PopBatch`** draining, instant selective **`AckNACK` ARQ** packet-loss recovery (with phase-preserving `0x05/0xFA` zero-DC DoP & `0x69` Native DSD concealment), and EMA-smoothed **`20 Hz SACK` (`BufferFillPermille`)** buffer telemetry driving the sender's `600‰`-centered PI-PLL pacer against the DAC's local crystal oscillator.
   - **Mode B (`FlagUDPIso = 0x00`)** — synchronous Pure TCP fallback over the persistent control connection.
-  - **In-Band `"SDMR"` (`True Gapless`, `Multi-Rate Hot-Switch` & `Fast Same-Track DSP Switch`)** — seamless track transitions without interrupting I²S `BCLK`/`LRCLK`/`MCLK` (`AckGapless = 0x0020`), dynamic on-the-fly sample-rate switching, and `< 5 ms` instant stale-buffer abort when live DSP oversampling/format parameters change mid-track on the same `StreamName` (e.g., **AMR** / HQ NOS live filter switching).
-  - **Zero-DC Clock-Hold `"SDMH"` & Base-Rate I²S Framing Primer** — keeps the external DAC PLL locked across pauses and track boundaries using even-frame-aligned clickless zero-DC silence (`0x00` PCM, balanced `0x69` Native DSD, alternating `0x05696900` / `0xFA696900` DoP), paired with an automatic `20 ms` base-rate (`44.1 / 48.0 kHz` `S32_LE`) MCLK/BCLK framing primer on cold-start `>= 352.8 kHz` NOS, DSD/DoP, and cross-crystal transitions.
+  - **In-Band `"SDMR"` (`True Gapless`, `Multi-Rate Hot-Switch` & `Generation-Guarded Fast Same-Track DSP Switch`)** — seamless track transitions without interrupting I²S `BCLK`/`LRCLK`/`MCLK` (`AckGapless = 0x0020`), dynamic on-the-fly sample-rate switching, and `< 5 ms` generation-isolated stale-buffer abort when live DSP oversampling/format parameters change mid-track on the same `StreamName` (e.g., **AMR** / HQ NOS live filter switching, immune to late old-segment reader/close races and false `AckXRUN` spikes).
+  - **Zero-DC Clock-Hold `"SDMH"` (`~175 ms` Ceiling) & Base-Rate I²S Framing Primer** — keeps the external DAC PLL locked across pauses and track boundaries using even-frame-aligned clickless zero-DC silence (`0x00` PCM, balanced `0x69` Native DSD, alternating `0x05696900` / `0xFA696900` DoP) strictly bounded by a `~175 ms` (`7 × 25 ms`) hold ceiling so DMA/speaker rings never bloat with dead silence, paired with an automatic `20 ms` base-rate (`44.1 / 48.0 kHz` `S32_LE`) MCLK/BCLK framing primer on cold-start `>= 352.8 kHz` NOS, DSD/DoP, and cross-crystal transitions.
   - **End-to-End Bit-Perfect Verification `"SDMV"` (`FlagStreamCRC`)** — computes IEEE 802.3 `CRC-32` directly on the hardware I²S DMA commit slice and verifies 100% bit-exact delivery against the sender's pre-network `StreamCRC32` (`AckVerified = 0x0080`).
 - **Two Selectable Audio Backends**
   1. **`mode: i2s_direct` (Default, Recommended)** — direct **ESP-IDF `driver/i2s_std.h`** DMA engine running in a dedicated high-priority FreeRTOS task pinned to `Core 1` (`APP_CPU`) with IRAM-safe I²S ISR (`CONFIG_I2S_ISR_IRAM_SAFE`), **APLL** support, configurable `MCLK` (`128x` / `256x` / `384x` / `512x`), `16 / 24 / 32-bit` PCM up to `384 kHz`, lossless **Native DSD → DoP (`0x05/0xFA`)** packing (`dsd_mode: dop`) or raw 1-bit Native DSD output (`dsd_mode: native`), and hardware `mute_pin` / `dsd_pin` GPIO control.
@@ -70,7 +70,7 @@ wifi:
 mdns:
 
 external_components:
-  - source: github://1orgar/esphome-sdm-link@v0.2.0
+  - source: github://1orgar/esphome-sdm-link@v0.2.1
     components: [sdm_link]
 
 sdm_link:

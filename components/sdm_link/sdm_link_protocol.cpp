@@ -278,9 +278,28 @@ bool SPSCAudioRing::init(size_t capacity_bytes, bool prefer_psram) {
   return true;
 }
 
-void SPSCAudioRing::reset() {
-  this->head_.store(0, std::memory_order_relaxed);
-  this->tail_.store(0, std::memory_order_relaxed);
+void SPSCAudioRing::reset() { (void) this->claim_generation(); }
+
+uint64_t SPSCAudioRing::claim_generation() {
+  uint64_t next_g = this->gen_.load(std::memory_order_relaxed) + 1ULL;
+  if (next_g == 0)
+    next_g = 1ULL;
+  this->aborted_.store(true, std::memory_order_release);
+  this->head_.store(0, std::memory_order_release);
+  this->tail_.store(0, std::memory_order_release);
+  this->gen_.store(next_g, std::memory_order_release);
+  this->aborted_.store(false, std::memory_order_release);
+  return next_g;
+}
+
+void SPSCAudioRing::abort_generation(uint64_t expected_gen) {
+  const uint64_t cur_g = this->gen_.load(std::memory_order_acquire);
+  if (expected_gen != 0 && cur_g != expected_gen) {
+    return;  // Stale close/abort from a previous segment generation -> strict no-op!
+  }
+  this->aborted_.store(true, std::memory_order_release);
+  const size_t h = this->head_.load(std::memory_order_acquire);
+  this->tail_.store(h, std::memory_order_release);
 }
 
 void SPSCAudioRing::clear_from_producer() {
@@ -294,25 +313,27 @@ void SPSCAudioRing::discard_all_from_consumer() {
 }
 
 size_t SPSCAudioRing::readable_bytes() const {
+  if (this->aborted_.load(std::memory_order_acquire))
+    return 0;
   const size_t h = this->head_.load(std::memory_order_acquire);
   const size_t t = this->tail_.load(std::memory_order_acquire);
-  return h - t;
+  return h >= t ? (h - t) : 0;
 }
 
 size_t SPSCAudioRing::writable_bytes() const {
-  if (this->capacity_ == 0)
+  if (this->capacity_ == 0 || this->aborted_.load(std::memory_order_acquire))
     return 0;
   const size_t used = this->readable_bytes();
   return used >= this->capacity_ ? 0 : (this->capacity_ - used);
 }
 
 size_t SPSCAudioRing::write(const uint8_t *src, size_t len) {
-  if (this->buf_ == nullptr || src == nullptr || len == 0)
+  if (this->buf_ == nullptr || src == nullptr || len == 0 || this->aborted_.load(std::memory_order_acquire))
     return 0;
 
   const size_t h = this->head_.load(std::memory_order_relaxed);
   const size_t t = this->tail_.load(std::memory_order_acquire);
-  const size_t used = h - t;
+  const size_t used = h >= t ? (h - t) : 0;
   if (used >= this->capacity_)
     return 0;
 
@@ -331,12 +352,30 @@ size_t SPSCAudioRing::write(const uint8_t *src, size_t len) {
 }
 
 size_t SPSCAudioRing::read(uint8_t *dst, size_t max_len) {
+  return this->read_gen(0, dst, max_len, nullptr);
+}
+
+size_t SPSCAudioRing::read_gen(uint64_t expected_gen, uint8_t *dst, size_t max_len, bool *out_closed) {
+  if (out_closed != nullptr)
+    *out_closed = false;
   if (this->buf_ == nullptr || dst == nullptr || max_len == 0)
     return 0;
 
+  if (this->aborted_.load(std::memory_order_acquire) ||
+      (expected_gen != 0 && this->gen_.load(std::memory_order_acquire) != expected_gen)) {
+    if (out_closed != nullptr)
+      *out_closed = true;
+    return 0;
+  }
+
   const size_t t = this->tail_.load(std::memory_order_relaxed);
   const size_t h = this->head_.load(std::memory_order_acquire);
-  const size_t avail = h - t;
+  if (expected_gen != 0 && this->gen_.load(std::memory_order_acquire) != expected_gen) {
+    if (out_closed != nullptr)
+      *out_closed = true;
+    return 0;
+  }
+  const size_t avail = h >= t ? (h - t) : 0;
   if (avail == 0)
     return 0;
 
@@ -349,6 +388,11 @@ size_t SPSCAudioRing::read(uint8_t *dst, size_t max_len) {
     std::memcpy(dst + first_chunk, this->buf_, to_read - first_chunk);
   }
 
+  if (expected_gen != 0 && this->gen_.load(std::memory_order_acquire) != expected_gen) {
+    if (out_closed != nullptr)
+      *out_closed = true;
+    return 0;
+  }
   this->tail_.store(t + to_read, std::memory_order_release);
   return to_read;
 }
@@ -845,12 +889,20 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
     }
   }
 
-  // If TCP Mode B has a stalled full buffer, probe for abrupt peer TCP disconnect (EOF) without reading payload
+  // If TCP Mode B has a stalled full buffer, probe for abrupt peer TCP disconnect (EOF)
+  // or a pipelined in-band control packet ("SDMR" / "SDME") without consuming audio payload
   if (this->client_fd_ >= 0 && this->state_ == SessionState::STREAMING_TCP && this->tcp_pending_bytes_ > 0) {
-    uint8_t probe = 0;
-    const ssize_t pn = ::recv(this->client_fd_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    uint8_t peek_hdr[kTCPHeaderBytes] = {};
+    const ssize_t pn = ::recv(this->client_fd_, peek_hdr, sizeof(peek_hdr), MSG_PEEK | MSG_DONTWAIT);
     if (pn == 0 || (pn < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
       this->close_active_session(true);
+    } else if (pn == static_cast<ssize_t>(kTCPHeaderBytes) && read_be32(peek_hdr + 4) == 0 &&
+               this->sink_ != nullptr && this->sink_->writable_bytes() == 0) {
+      const uint32_t ctrl = read_be32(peek_hdr + 8);
+      if (ctrl == kCtrlMagicReconfig || ctrl == kCtrlMagicEOS) {
+        this->tcp_pending_bytes_ = 0;
+        this->tcp_pending_offset_ = 0;
+      }
     }
   }
 
@@ -869,17 +921,18 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
       max_fd = this->ssdp_fd_;
   }
 
-  const bool watch_client =
-      (this->client_fd_ >= 0) && !(this->state_ == SessionState::STREAMING_TCP && this->tcp_pending_bytes_ > 0);
+  const bool tcp_backpressured = (this->state_ == SessionState::STREAMING_TCP && this->tcp_pending_bytes_ > 0);
+  const bool watch_client = (this->client_fd_ >= 0) && !tcp_backpressured;
   if (watch_client) {
     FD_SET(this->client_fd_, &rfds);
     if (this->client_fd_ > max_fd)
       max_fd = this->client_fd_;
   }
 
+  const uint32_t effective_poll_ms = tcp_backpressured ? std::min<uint32_t>(poll_timeout_ms, 1u) : poll_timeout_ms;
   struct timeval tv {};
-  tv.tv_sec = static_cast<long>(poll_timeout_ms / 1000u);
-  tv.tv_usec = static_cast<long>((poll_timeout_ms % 1000u) * 1000u);
+  tv.tv_sec = static_cast<long>(effective_poll_ms / 1000u);
+  tv.tv_usec = static_cast<long>((effective_poll_ms % 1000u) * 1000u);
 
   const int ready = ::select(max_fd + 1, &rfds, nullptr, nullptr, &tv);
   if (ready > 0) {
@@ -1109,6 +1162,7 @@ bool SDMLinkServer::begin_segment(const SessionHeader &hdr, bool is_reconfig, bo
   this->check_crc_ = (hdr.flags & kFlagCRC32) != 0;
   this->want_stream_crc_ = (hdr.flags & kFlagStreamCRC) != 0;
   this->clock_hold_active_ = false;
+  this->clock_hold_seq_ = 0;
   this->clock_hold_until_us_ = 0;
   this->seg_wire_bytes_ = 0;
   this->seg_packets_ = 0;
@@ -1171,6 +1225,7 @@ void SDMLinkServer::close_active_session(bool abort_sink) {
   this->active_stream_name_.clear();
   this->state_ = SessionState::IDLE;
   this->clock_hold_active_ = false;
+  this->clock_hold_seq_ = 0;
   this->clock_hold_until_us_ = 0;
   this->smoothed_fill_permille_ = -1.0f;
   this->tcp_pending_bytes_ = 0;
@@ -1276,8 +1331,12 @@ void SDMLinkServer::pump_reorder_ring() {
       const size_t written = this->sink_->write_frames(this->pop_batch_buf_, res.bytes);
       this->seg_wire_bytes_ += written;
 
-      if (this->clock_hold_active_) {
+      // Only exit Clock-Hold once post-pause resume packets (seq >= clock_hold_seq_) arrive;
+      // pre-hold in-flight UDP datagrams (seq < clock_hold_seq_) drain cleanly without cancelling hold!
+      if (this->clock_hold_active_ &&
+          (this->clock_hold_seq_ == 0 || this->reorder_ring_.last_played_seq() >= this->clock_hold_seq_)) {
         this->clock_hold_active_ = false;
+        this->clock_hold_seq_ = 0;
         this->sink_->set_clock_hold(false);
         std::lock_guard<std::mutex> lock(this->telemetry_mu_);
         this->telemetry_.clock_hold = false;
@@ -1369,6 +1428,7 @@ void SDMLinkServer::handle_udp_iso_control_readable() {
       if (hold_ms == 0)
         hold_ms = this->cfg_.default_clock_hold_ms > 0 ? this->cfg_.default_clock_hold_ms : kDefaultClockHoldMs;
       this->clock_hold_until_us_ = monotonic_micros() + static_cast<uint64_t>(hold_ms) * 1000ULL;
+      this->clock_hold_seq_ = ph.seq;
       this->clock_hold_active_ = true;
       this->sink_->set_clock_hold(true);
       std::lock_guard<std::mutex> lock(this->telemetry_mu_);
@@ -1383,6 +1443,7 @@ void SDMLinkServer::handle_udp_iso_control_readable() {
         return;
       }
       this->clock_hold_active_ = false;
+      this->clock_hold_seq_ = 0;
       this->sink_->set_clock_hold(false);
 
       const bool next_native_dsd =
@@ -1396,7 +1457,10 @@ void SDMLinkServer::handle_udp_iso_control_readable() {
            next_hdr.format != this->active_stream_.wire_format || next_hdr.channels != this->active_stream_.channels ||
            next_dsd != this->active_stream_.is_dsd || next_dop != this->active_stream_.is_dop);
 
-      if (!same_track_param_change) {
+      if (same_track_param_change) {
+        // Immediately invalidate old SessionID so in-flight old-rate UDP datagrams cannot touch the ring
+        this->active_session_id_ = 0;
+      } else {
         this->wait_and_flush_udp_tail(ph.seq, 60);
       }
 

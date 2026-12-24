@@ -57,6 +57,15 @@ class SimulatedCrystalI2SSink final : public AudioSink {
     return this->dma_bytes_;
   }
 
+  size_t ring_readable_bytes() const { return this->ring_.readable_bytes(); }
+
+  size_t hold_silence_buffered_bytes() const {
+    std::lock_guard<std::mutex> lock(this->mu_);
+    return this->hold_buffered_bytes_;
+  }
+
+  SPSCAudioRing *raw_ring() { return &this->ring_; }
+
   bool supports(const StreamConfig &cfg) const override {
     const size_t bps = wire_bytes_per_sample(cfg.wire_format);
     if (bps == 0 || cfg.channels < 1 || cfg.channels > 2 || cfg.sample_rate < 8000)
@@ -78,15 +87,27 @@ class SimulatedCrystalI2SSink final : public AudioSink {
     if (this->open_ && this->cfg_.sample_rate == cfg.sample_rate && this->cfg_.is_dsd == cfg.is_dsd &&
         this->cfg_.is_dop == cfg.is_dop) {
       out_gapless = true;
+      if (this->ring_.is_aborted()) {
+        this->active_gen_ = this->ring_.claim_generation();
+      }
     } else {
       out_gapless = false;
-      this->ring_.reset();
+      this->active_gen_ = this->ring_.claim_generation();
+    }
+    {
+      std::lock_guard<std::mutex> crc_lock(this->crc_mu_);
+      this->dma_crc32_ = 0;
+      this->dma_bytes_ = 0;
     }
     this->cfg_ = cfg;
     const size_t fb = wire_bytes_per_sample(cfg.wire_format) * cfg.channels;
     this->wire_frame_bytes_.store(fb > 0 ? fb : 8);
     const uint64_t byte_rate = static_cast<uint64_t>(cfg.sample_rate) * (fb > 0 ? fb : 8);
     this->target_bytes_ = std::max<size_t>(16384, std::min<size_t>(this->ring_.capacity(), byte_rate / 10));
+    this->silence_pacer_.reset();
+    this->hold_buffered_bytes_ = 0;
+    this->had_audio_.store(false);
+    this->clock_hold_.store(false);
     this->open_ = true;
     return true;
   }
@@ -115,7 +136,12 @@ class SimulatedCrystalI2SSink final : public AudioSink {
 
   void discard_queued() override {
     std::lock_guard<std::mutex> lock(this->mu_);
-    this->ring_.reset();
+    this->ring_.abort_generation(this->active_gen_);
+    this->open_ = false;
+    this->had_audio_.store(false);
+    this->clock_hold_.store(false);
+    this->silence_pacer_.reset();
+    this->hold_buffered_bytes_ = 0;
   }
 
   void drain_queued(uint32_t timeout_ms) override {
@@ -130,13 +156,16 @@ class SimulatedCrystalI2SSink final : public AudioSink {
       this->drain_queued(100);
     std::lock_guard<std::mutex> lock(this->mu_);
     if (abort_immediately)
-      this->ring_.reset();
+      this->ring_.abort_generation(this->active_gen_);
     this->open_ = false;
+    this->had_audio_.store(false);
     this->clock_hold_.store(false);
+    this->silence_pacer_.reset();
+    this->hold_buffered_bytes_ = 0;
   }
 
   uint16_t buffer_fill_permille(bool &out_xrun_since_last) override {
-    out_xrun_since_last = false;
+    out_xrun_since_last = this->xrun_latched_.exchange(false);
     return compute_buffer_fill_permille(this->ring_.readable_bytes(), this->target_bytes_, this->ring_.capacity());
   }
 
@@ -162,8 +191,11 @@ class SimulatedCrystalI2SSink final : public AudioSink {
     return matched;
   }
 
-  uint64_t total_xruns() const override { return 0; }
-  void reset_xruns() override {}
+  uint64_t total_xruns() const override { return this->xruns_.load(); }
+  void reset_xruns() override {
+    this->xruns_.store(0);
+    this->xrun_latched_.store(false);
+  }
 
  private:
   void consumer_loop() {
@@ -172,13 +204,11 @@ class SimulatedCrystalI2SSink final : public AudioSink {
     bool dop_phase = false;
 
     while (this->running_.load()) {
-      if (this->stalled_.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        continue;
-      }
+      const bool is_stalled = this->stalled_.load();
       size_t got = 0;
       StreamConfig cur_cfg{};
       size_t fb = 8;
+      bool injected_hold = false;
       {
         std::lock_guard<std::mutex> lock(this->mu_);
         if (this->open_) {
@@ -186,9 +216,43 @@ class SimulatedCrystalI2SSink final : public AudioSink {
           fb = this->wire_frame_bytes_.load();
           if (fb == 0)
             fb = 8;
-          const size_t max_chunk = (sizeof(wire_buf) / fb) * fb;
-          got = this->ring_.read(wire_buf, max_chunk);
+          if (!is_stalled) {
+            const size_t max_chunk = (sizeof(wire_buf) / fb) * fb;
+            got = this->ring_.read_gen(this->active_gen_, wire_buf, max_chunk);
+            if (got > 0) {
+              this->had_audio_.store(true);
+              this->silence_pacer_.reset();
+              this->hold_buffered_bytes_ = 0;
+            }
+          }
+          if (got == 0 && this->clock_hold_.load()) {
+            const uint64_t now_us = monotonic_micros();
+            const size_t max_hold = max_clock_hold_buffered_bytes(cur_cfg.sample_rate, fb);
+            if (this->silence_pacer_.can_inject(now_us, this->hold_buffered_bytes_, max_hold)) {
+              size_t sil_frames = (cur_cfg.sample_rate / 100u);  // ~10 ms slice
+              if (sil_frames < 32)
+                sil_frames = 32;
+              sil_frames = (sil_frames + 1u) & ~size_t(1);
+              const size_t max_frames = (sizeof(wire_buf) / fb) & ~size_t(1);
+              if (max_frames >= 2 && sil_frames > max_frames)
+                sil_frames = max_frames;
+              const size_t sil_bytes = fill_wire_zero_dc_silence(wire_buf, sil_frames, cur_cfg.wire_format,
+                                                                 cur_cfg.channels, cur_cfg.is_dsd, cur_cfg.is_dop,
+                                                                 dop_phase);
+              this->silence_pacer_.record_injected_frames(now_us, sil_frames, cur_cfg.sample_rate);
+              this->hold_buffered_bytes_ += sil_bytes;
+              if (!is_stalled && this->hold_buffered_bytes_ > sil_bytes) {
+                this->hold_buffered_bytes_ = sil_bytes;
+              }
+              injected_hold = true;
+            }
+          }
         }
+      }
+
+      if (is_stalled) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
       }
 
       if (got > 0) {
@@ -207,6 +271,8 @@ class SimulatedCrystalI2SSink final : public AudioSink {
         if (sleep_us > 200) {
           std::this_thread::sleep_for(std::chrono::microseconds(sleep_us / 2));
         }
+      } else if (injected_hold) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
       } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
@@ -220,13 +286,19 @@ class SimulatedCrystalI2SSink final : public AudioSink {
   std::atomic<bool> running_{false};
   std::atomic<bool> stalled_{false};
   std::atomic<bool> clock_hold_{false};
+  std::atomic<bool> had_audio_{false};
+  std::atomic<bool> xrun_latched_{false};
+  std::atomic<uint64_t> xruns_{0};
   std::thread consumer_thread_;
 
   mutable std::mutex mu_;
   StreamConfig cfg_{};
+  uint64_t active_gen_{1};
   bool open_{false};
   std::atomic<size_t> wire_frame_bytes_{8};
   size_t target_bytes_{32768};
+  ClockHoldPacer silence_pacer_{};
+  size_t hold_buffered_bytes_{0};
 
   mutable std::mutex crc_mu_;
   uint32_t dma_crc32_{0};
@@ -468,8 +540,260 @@ void run_unit_tests() {
     srv.stop_sockets();
   }
 
+  // 9. sdm-ctl v0.8.8 Section 4 Regression Suite (Fix 4 & Fix 5):
+  // (9a) Fix 4: SPSCRingReader late close() & stale read() must never abort or steal from a newly claimed generation!
+  {
+    SPSCAudioRing ring;
+    assert(ring.init(65536, false));
+
+    // Case 1: Graceful EOF release -> new segment claim_generation() -> late old_reader1.close() is a strict no-op
+    const uint64_t g1 = ring.claim_generation();
+    assert(g1 >= 1);
+    SPSCRingReader old_reader1(&ring);
+    old_reader1.release_on_eof();
+
+    const uint64_t g2 = ring.claim_generation();
+    assert(g2 != g1);
+    SPSCRingReader new_reader1(&ring);
+
+    old_reader1.close();  // Simulates stopStreamKeepWarm() calling closer.Close() on stale oldReader1!
+    assert(!ring.is_aborted());
+
+    std::vector<uint8_t> payload1(1024, 0x5A);
+    assert(ring.write(payload1.data(), payload1.size()) == payload1.size());
+    std::vector<uint8_t> got1(1024, 0);
+    bool closed1 = false;
+    assert(new_reader1.read(got1.data(), got1.size(), &closed1) == payload1.size() && !closed1);
+    assert(got1 == payload1);
+    new_reader1.close();
+
+    // Case 2: Same-track SDMR abort_generation() -> new segment claim_generation() -> late old_reader2.close() & read()
+    const uint64_t g3 = ring.claim_generation();
+    SPSCRingReader old_reader2(&ring);
+    ring.abort_generation(g3);
+    uint8_t scratch[64] = {};
+    bool closed2 = false;
+    assert(old_reader2.read(scratch, sizeof(scratch), &closed2) == 0 && closed2);
+
+    const uint64_t g4 = ring.claim_generation();
+    assert(g4 != g3);
+    SPSCRingReader new_reader2(&ring);
+
+    std::vector<uint8_t> payload2(2048, 0xA5);
+    assert(ring.write(payload2.data(), payload2.size()) == payload2.size());
+
+    // Late close() AND stale read() from old_reader2 must neither abort g4 nor steal bytes from new_reader2!
+    old_reader2.close();
+    bool stale_closed = false;
+    assert(old_reader2.read(scratch, sizeof(scratch), &stale_closed) == 0 && stale_closed);
+    assert(!ring.is_aborted());
+    assert(ring.write(payload2.data(), payload2.size()) == payload2.size());
+
+    std::vector<uint8_t> got2(payload2.size() * 2, 0);
+    bool new_closed = false;
+    assert(new_reader2.read(got2.data(), got2.size(), &new_closed) == got2.size() && !new_closed);
+    new_reader2.close();
+  }
+
+  // (9b) Fix 4 End-to-End: Rapid cross-grid same-track "SDMR" (384k <-> 352.8k) with delayed old-reader close()
+  // + post-SDMR "SDMV" StreamCRC32 proof (0 dropped connections, 0 false XRUNs!)
+  {
+    SimulatedCrystalI2SSink live_sink(65536, DSDMode::DOP, 384000, 256, /*stall_consumer=*/false);
+    ServerConfig cfg{};
+    cfg.tcp_port = 0;
+    cfg.udp_port = 0;
+    cfg.max_pcm_rate = 384000;
+    cfg.max_dsd_multiplier = 256;
+    cfg.dsd_mode = DSDMode::DOP;
+    cfg.reorder_slots = 128;
+    cfg.prebuffer_packets = 4;
+    cfg.enable_ssdp = false;
+
+    SDMLinkServer srv;
+    assert(srv.init(cfg, &live_sink));
+    assert(srv.start_sockets());
+
+    std::atomic<bool> stop_srv{false};
+    std::thread srv_thread([&]() {
+      while (!stop_srv.load()) {
+        srv.run_step(2);
+      }
+    });
+
+    int cfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(cfd >= 0);
+    int one = 1;
+    (void) setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv.bound_tcp_port());
+    assert(::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+
+    const uint32_t rates[4] = {384000, 352800, 384000, 352800};
+    std::vector<uint8_t> chunk(1344, 0x3C);
+    std::vector<std::thread> late_closers;
+    uint32_t final_crc = 0;
+
+    for (int step = 0; step < 4; ++step) {
+      if (step > 0) {
+        // Capture old generation reader before sending same-track SDMR and close it 6 ms AFTER new segment starts!
+        auto *ring_ptr = live_sink.raw_ring();
+        const uint64_t old_gen = ring_ptr->generation();
+        late_closers.emplace_back([ring_ptr, old_gen]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(6));
+          ring_ptr->abort_generation(old_gen);
+        });
+
+        uint8_t sdmr[12] = {};
+        write_be32(sdmr, 99);
+        write_be32(sdmr + 4, 0);
+        write_be32(sdmr + 8, kCtrlMagicReconfig);
+        assert(::send(cfd, sdmr, 12, 0) == 12);
+      }
+
+      auto sh = build_session_hdr_bytes(kFlagStreamCRC, WIRE_FMT_S32_LE, 2, rates[step], "same-track-cross-grid");
+      assert(::send(cfd, sh.data(), sh.size(), 0) == static_cast<ssize_t>(sh.size()));
+      uint8_t hs_ack[12] = {};
+      assert(::recv(cfd, hs_ack, 12, MSG_WAITALL) == 12);
+      assert((read_be16(hs_ack + 10) & kAckOK) != 0);
+
+      final_crc = 0;
+      for (uint32_t seq = 1; seq <= 8; ++seq) {
+        chunk[0] = static_cast<uint8_t>(step * 16 + seq);
+        final_crc = crc32_ieee_update(final_crc, chunk.data(), chunk.size());
+
+        uint8_t ph[12] = {};
+        write_be32(ph, seq);
+        write_be32(ph + 4, static_cast<uint32_t>(chunk.size()));
+        write_be32(ph + 8, 0);
+        assert(::send(cfd, ph, 12, 0) == 12);
+        assert(::send(cfd, chunk.data(), chunk.size(), 0) == static_cast<ssize_t>(chunk.size()));
+
+        uint8_t pkt_ack[12] = {};
+        assert(::recv(cfd, pkt_ack, 12, MSG_WAITALL) == 12);
+        assert((read_be16(pkt_ack + 10) & kAckOK) != 0);
+        assert((read_be16(pkt_ack + 10) & kAckXRUN) == 0);
+      }
+    }
+
+    // Verify E2E StreamCRC32 ("SDMV") on the final 352.8 kHz post-SDMR segment
+    uint8_t sdmv[16] = {};
+    write_be32(sdmv, 9);
+    write_be32(sdmv + 4, 0);
+    write_be32(sdmv + 8, kCtrlMagicVerify);
+    write_be32(sdmv + 12, final_crc);
+    assert(::send(cfd, sdmv, 16, 0) == 16);
+
+    uint8_t ver_ack[12] = {};
+    assert(::recv(cfd, ver_ack, 12, MSG_WAITALL) == 12);
+    assert((read_be16(ver_ack + 10) & kAckVerified) != 0);
+    assert(read_be16(ver_ack + 8) == 1);
+    assert(read_be32(ver_ack + 4) == final_crc);
+    assert(live_sink.total_xruns() == 0);
+
+    for (auto &th : late_closers) {
+      th.join();
+    }
+    ::close(cfd);
+
+    stop_srv.store(true);
+    srv_thread.join();
+    srv.stop_sockets();
+  }
+
+  // (9c) Fix 5: "SDMH" Clock-Hold ~175 ms buffer ceiling (7 x 25 ms) & out-of-order pre-hold UDP datagram handling
+  {
+    SimulatedCrystalI2SSink hold_sink(262144, DSDMode::DOP, 384000, 256, /*stall_consumer=*/true);
+    ServerConfig cfg{};
+    cfg.tcp_port = 0;
+    cfg.udp_port = 0;
+    cfg.max_pcm_rate = 384000;
+    cfg.max_dsd_multiplier = 256;
+    cfg.dsd_mode = DSDMode::DOP;
+    cfg.reorder_slots = 128;
+    cfg.prebuffer_packets = 2;
+    cfg.enable_ssdp = false;
+
+    SDMLinkServer srv;
+    assert(srv.init(cfg, &hold_sink));
+    assert(srv.start_sockets());
+
+    std::atomic<bool> stop_srv{false};
+    std::thread srv_thread([&]() {
+      while (!stop_srv.load()) {
+        srv.run_step(2);
+      }
+    });
+
+    int cfd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(cfd >= 0);
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv.bound_tcp_port());
+    assert(::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+
+    auto sh = build_session_hdr_bytes(kFlagClockHold | kFlagUDPIso, WIRE_FMT_S32_LE, 2, 384000, "sdmh-ceiling-384k");
+    assert(::send(cfd, sh.data(), sh.size(), 0) == static_cast<ssize_t>(sh.size()));
+    uint8_t hs_ack[12] = {};
+    assert(::recv(cfd, hs_ack, 12, MSG_WAITALL) == 12);
+    const uint16_t sess_id = static_cast<uint16_t>(read_be32(hs_ack + 4) >> 16);
+    const uint16_t uport = static_cast<uint16_t>(read_be32(hs_ack + 4) & 0xFFFFu);
+
+    int ufd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in uaddr {};
+    uaddr.sin_family = AF_INET;
+    uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uaddr.sin_port = htons(uport);
+
+    // Send seq 1 over UDP, then TCP "SDMH" with ph.seq = 3 BEFORE pre-hold UDP seq 2 arrives!
+    uint8_t upkt[16 + 1344] = {};
+    upkt[0] = 'S';
+    upkt[1] = 'U';
+    write_be16(upkt + 2, sess_id);
+    write_be16(upkt + 8, 1344);
+    write_be32(upkt + 4, 1);
+    (void) ::sendto(ufd, upkt, sizeof(upkt), 0, reinterpret_cast<struct sockaddr *>(&uaddr), sizeof(uaddr));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    uint8_t sdmh[12] = {};
+    write_be32(sdmh, 3);  // Hold starting at seq 3 (so seq 2 is pre-hold in-flight audio!)
+    write_be32(sdmh + 4, 0);
+    write_be32(sdmh + 8, kCtrlMagicHold);
+    assert(::send(cfd, sdmh, 12, 0) == 12);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    assert(srv.get_telemetry().clock_hold);
+
+    // Late arrival of pre-hold UDP seq 2 (< 3) must NOT prematurely cancel clock_hold!
+    write_be32(upkt + 4, 2);
+    (void) ::sendto(ufd, upkt, sizeof(upkt), 0, reinterpret_cast<struct sockaddr *>(&uaddr), sizeof(uaddr));
+
+    // Hold for 240 ms while consumer is stalled: SPSCAudioRing must have 0 synthetic silence bloat,
+    // and downstream ClockHoldPacer buffered silence must stay > 0 and strictly <= ~175 ms ceiling!
+    std::this_thread::sleep_for(std::chrono::milliseconds(240));
+    assert(srv.get_telemetry().clock_hold);
+    assert(hold_sink.ring_readable_bytes() == 2 * 1344);  // Only real packets seq 1 & 2, 0 silence bloat in ring!
+    const size_t hold_bytes = hold_sink.hold_silence_buffered_bytes();
+    const size_t max_allowed = clock_hold_silence_chunk_bytes(384000, 8) * 8u;  // 7 chunks ceiling (+ <=1 slice margin)
+    assert(hold_bytes > 0 && hold_bytes <= max_allowed);
+
+    // Post-pause UDP seq 3 (>= 3) cleanly exits clock_hold!
+    write_be32(upkt + 4, 3);
+    (void) ::sendto(ufd, upkt, sizeof(upkt), 0, reinterpret_cast<struct sockaddr *>(&uaddr), sizeof(uaddr));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(!srv.get_telemetry().clock_hold);
+
+    ::close(ufd);
+    ::close(cfd);
+
+    stop_srv.store(true);
+    srv_thread.join();
+    srv.stop_sockets();
+  }
+
   std::printf(
-      "[PASS] All C++ audio unpackers, DoP ARQ concealment, PopBatch, Primer, Full-Pipe & Fast-SDMR tests passed!\n");
+      "[PASS] All C++ audio unpackers, DoP ARQ, PopBatch, Primer, Full-Pipe, Generation-SDMR & 175ms-SDMH tests passed!\n");
 }
 
 }  // namespace
