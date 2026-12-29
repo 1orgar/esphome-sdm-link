@@ -160,6 +160,24 @@ std::string trim_ascii(const std::string &s) {
   return s.substr(b, e - b);
 }
 
+std::string sanitize_ssdp_header(const std::string &s) {
+  std::string out;
+  out.reserve(s.size());
+  bool prev_newline = false;
+  for (char c : s) {
+    if (c == '\r' || c == '\n') {
+      if (!prev_newline && !out.empty() && out.back() != ' ') {
+        out.push_back(' ');
+      }
+      prev_newline = true;
+    } else {
+      prev_newline = false;
+      out.push_back(c);
+    }
+  }
+  return trim_ascii(out);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -674,6 +692,8 @@ bool SDMLinkServer::init(const ServerConfig &cfg, AudioSink *sink) {
   if (sink == nullptr)
     return false;
   this->cfg_ = cfg;
+  this->cfg_.friendly_name = sanitize_ssdp_header(cfg.friendly_name);
+  this->cfg_.device_uuid = sanitize_ssdp_header(cfg.device_uuid);
   if (this->cfg_.udp_port == 0)
     this->cfg_.udp_port = this->cfg_.tcp_port;
   this->sink_ = sink;
@@ -775,10 +795,16 @@ bool SDMLinkServer::start_sockets() {
 void SDMLinkServer::stop_sockets() {
   this->close_active_session(true);
   if (this->ssdp_fd_ >= 0) {
+    if (this->cfg_.enable_ssdp && this->ssdp_joined_ && this->ssdp_was_enabled_) {
+      this->send_ssdp_byebye();
+    }
     ::close(this->ssdp_fd_);
     this->ssdp_fd_ = -1;
   }
+  this->bound_ssdp_port_.store(0, std::memory_order_relaxed);
   this->ssdp_joined_ = false;
+  this->last_ssdp_alive_us_ = 0;
+  this->ssdp_followup_alive_us_ = 0;
   if (this->udp_fd_ >= 0) {
     ::close(this->udp_fd_);
     this->udp_fd_ = -1;
@@ -790,9 +816,9 @@ void SDMLinkServer::stop_sockets() {
 }
 
 void SDMLinkServer::set_enabled(bool enabled) {
-  this->enabled_.store(enabled, std::memory_order_relaxed);
+  this->enabled_.store(enabled, std::memory_order_release);
   if (!enabled) {
-    this->disconnect_requested_.store(true, std::memory_order_relaxed);
+    this->disconnect_requested_.store(true, std::memory_order_release);
   }
   std::lock_guard<std::mutex> lock(this->telemetry_mu_);
   this->telemetry_.enabled = enabled;
@@ -957,11 +983,32 @@ void SDMLinkServer::run_step(uint32_t poll_timeout_ms) {
   }
 
   const uint64_t now_us = monotonic_micros();
+  const bool is_enabled = this->enabled_.load(std::memory_order_acquire);
 
-  // Periodic 30 s SSDP NOTIFY ssdp:alive broadcast
-  if (this->cfg_.enable_ssdp && this->ssdp_fd_ >= 0 && this->ssdp_joined_) {
+  // Synchronize UPnP SSDP advertisement with Input Lock (`enabled`) on the socket-owner thread:
+  // send `ssdp:byebye` when disabled, and double `ssdp:alive` (0 ms + 1500 ms per UPnP DA 1.1) when enabled!
+  if (this->ssdp_was_enabled_ && !is_enabled) {
+    this->ssdp_was_enabled_ = false;
+    this->ssdp_followup_alive_us_ = 0;
+    if (this->cfg_.enable_ssdp && this->ssdp_fd_ >= 0 && this->ssdp_joined_) {
+      this->send_ssdp_byebye();
+    }
+  } else if (!this->ssdp_was_enabled_ && is_enabled) {
+    this->ssdp_was_enabled_ = true;
+    this->last_ssdp_alive_us_ = 0;
+    this->ssdp_followup_alive_us_ = 0;
+  }
+
+  if (is_enabled && this->cfg_.enable_ssdp && this->ssdp_fd_ >= 0 && this->ssdp_joined_) {
     if (this->last_ssdp_alive_us_ == 0 || (now_us - this->last_ssdp_alive_us_) >= kSSDPAliveUs) {
+      const bool first_announce = (this->last_ssdp_alive_us_ == 0);
       this->last_ssdp_alive_us_ = now_us;
+      this->send_ssdp_alive();
+      if (first_announce) {
+        this->ssdp_followup_alive_us_ = now_us + 1500000ULL;  // Second UPnP DA 1.1 startup alive (+1.5 s)
+      }
+    } else if (this->ssdp_followup_alive_us_ > 0 && now_us >= this->ssdp_followup_alive_us_) {
+      this->ssdp_followup_alive_us_ = 0;
       this->send_ssdp_alive();
     }
   }
@@ -1770,13 +1817,21 @@ bool SDMLinkServer::start_ssdp_socket() {
   struct sockaddr_in addr {};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  addr.sin_port = htons(kSSDPPort);
+  addr.sin_port = htons(this->cfg_.ssdp_port);
 
   if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
     ::close(fd);
     return false;
   }
   set_socket_nonblocking(fd, true);
+
+  socklen_t alen = sizeof(addr);
+  uint16_t actual_ssdp_port = this->cfg_.ssdp_port;
+  if (::getsockname(fd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0) {
+    actual_ssdp_port = ntohs(addr.sin_port);
+  }
+  this->bound_ssdp_port_.store(actual_ssdp_port, std::memory_order_relaxed);
+  this->ssdp_was_enabled_ = this->enabled_.load(std::memory_order_acquire);
   this->ssdp_fd_ = fd;
   return true;
 }
@@ -1804,6 +1859,9 @@ void SDMLinkServer::handle_ssdp_readable() {
   const ssize_t n =
       ::recvfrom(this->ssdp_fd_, buf, sizeof(buf) - 1, MSG_DONTWAIT, reinterpret_cast<struct sockaddr *>(&src), &slen);
   if (n <= 0)
+    return;
+  // Drain datagram first so select() never spins, then suppress SSDP discovery while Input Lock disables SDM-Link!
+  if (!this->enabled_.load(std::memory_order_acquire))
     return;
   buf[n] = '\0';
 
@@ -1850,7 +1908,7 @@ void SDMLinkServer::handle_ssdp_readable() {
   const std::string xlink = this->build_x_sdm_link_header();
   const uint16_t tcp_port = this->bound_tcp_port_.load(std::memory_order_relaxed);
 
-  char resp[768] = {};
+  char resp[832] = {};
   const int rlen = std::snprintf(resp, sizeof(resp),
                                  "HTTP/1.1 200 OK\r\n"
                                  "CACHE-CONTROL: max-age=1800\r\n"
@@ -1860,18 +1918,20 @@ void SDMLinkServer::handle_ssdp_readable() {
                                  "ST: %s\r\n"
                                  "USN: uuid:%s::%s\r\n"
                                  "X-SDM-LINK: %s\r\n"
-                                 "X-SDM-LINK-NAME: %s\r\n\r\n",
+                                 "X-SDM-LINK-NAME: %s\r\n"
+                                 "BOOTID.UPNP.ORG: 1\r\n"
+                                 "CONFIGID.UPNP.ORG: 1\r\n\r\n",
                                  ip.c_str(), static_cast<unsigned>(tcp_port), reply_st.c_str(),
                                  this->cfg_.device_uuid.c_str(), reply_st.c_str(), xlink.c_str(),
                                  this->cfg_.friendly_name.c_str());
-  if (rlen > 0) {
+  if (rlen > 0 && static_cast<size_t>(rlen) < sizeof(resp)) {
     (void) ::sendto(this->ssdp_fd_, resp, static_cast<size_t>(rlen), 0, reinterpret_cast<struct sockaddr *>(&src),
                     slen);
   }
 }
 
 void SDMLinkServer::send_ssdp_alive() {
-  if (this->ssdp_fd_ < 0)
+  if (this->ssdp_fd_ < 0 || !this->enabled_.load(std::memory_order_acquire))
     return;
 
   std::string ip;
@@ -1882,16 +1942,17 @@ void SDMLinkServer::send_ssdp_alive() {
   if (ip.empty() || ip == "0.0.0.0")
     return;
 
+  const uint16_t dst_port = this->cfg_.ssdp_port > 0 ? this->cfg_.ssdp_port : kSSDPPort;
   struct sockaddr_in dst {};
   dst.sin_family = AF_INET;
   dst.sin_addr.s_addr = inet_addr(kSSDPMulticastIP);
-  dst.sin_port = htons(kSSDPPort);
+  dst.sin_port = htons(dst_port);
 
   const char *nt = "urn:sdm-lab:service:SDMLink:1";
   const std::string xlink = this->build_x_sdm_link_header();
   const uint16_t tcp_port = this->bound_tcp_port_.load(std::memory_order_relaxed);
 
-  char msg[768] = {};
+  char msg[832] = {};
   const int mlen = std::snprintf(msg, sizeof(msg),
                                  "NOTIFY * HTTP/1.1\r\n"
                                  "HOST: %s:%u\r\n"
@@ -1902,11 +1963,41 @@ void SDMLinkServer::send_ssdp_alive() {
                                  "SERVER: ESPHome/1.0 UPnP/1.1 SDM-Link/1.0\r\n"
                                  "USN: uuid:%s::%s\r\n"
                                  "X-SDM-LINK: %s\r\n"
-                                 "X-SDM-LINK-NAME: %s\r\n\r\n",
+                                 "X-SDM-LINK-NAME: %s\r\n"
+                                 "BOOTID.UPNP.ORG: 1\r\n"
+                                 "CONFIGID.UPNP.ORG: 1\r\n\r\n",
                                  kSSDPMulticastIP, static_cast<unsigned>(kSSDPPort), ip.c_str(),
                                  static_cast<unsigned>(tcp_port), nt, this->cfg_.device_uuid.c_str(), nt, xlink.c_str(),
                                  this->cfg_.friendly_name.c_str());
-  if (mlen > 0) {
+  if (mlen > 0 && static_cast<size_t>(mlen) < sizeof(msg)) {
+    (void) ::sendto(this->ssdp_fd_, msg, static_cast<size_t>(mlen), 0, reinterpret_cast<struct sockaddr *>(&dst),
+                    sizeof(dst));
+  }
+}
+
+void SDMLinkServer::send_ssdp_byebye() {
+  if (this->ssdp_fd_ < 0)
+    return;
+
+  const uint16_t dst_port = this->cfg_.ssdp_port > 0 ? this->cfg_.ssdp_port : kSSDPPort;
+  struct sockaddr_in dst {};
+  dst.sin_family = AF_INET;
+  dst.sin_addr.s_addr = inet_addr(kSSDPMulticastIP);
+  dst.sin_port = htons(dst_port);
+
+  const char *nt = "urn:sdm-lab:service:SDMLink:1";
+  char msg[512] = {};
+  const int mlen = std::snprintf(msg, sizeof(msg),
+                                 "NOTIFY * HTTP/1.1\r\n"
+                                 "HOST: %s:%u\r\n"
+                                 "NT: %s\r\n"
+                                 "NTS: ssdp:byebye\r\n"
+                                 "USN: uuid:%s::%s\r\n"
+                                 "BOOTID.UPNP.ORG: 1\r\n"
+                                 "CONFIGID.UPNP.ORG: 1\r\n\r\n",
+                                 kSSDPMulticastIP, static_cast<unsigned>(kSSDPPort), nt,
+                                 this->cfg_.device_uuid.c_str(), nt);
+  if (mlen > 0 && static_cast<size_t>(mlen) < sizeof(msg)) {
     (void) ::sendto(this->ssdp_fd_, msg, static_cast<size_t>(mlen), 0, reinterpret_cast<struct sockaddr *>(&dst),
                     sizeof(dst));
   }

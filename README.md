@@ -70,7 +70,7 @@ wifi:
 mdns:
 
 external_components:
-  - source: github://1orgar/esphome-sdm-link@v0.2.1
+  - source: github://1orgar/esphome-sdm-link@v0.2.2
     components: [sdm_link]
 
 sdm_link:

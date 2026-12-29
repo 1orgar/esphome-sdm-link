@@ -25,11 +25,11 @@ test-python:
 	python3 -m py_compile ../components/sdm_link/*.py
 
 verify: host_compliance_runner
-	@./host_compliance_runner 49253 & \
+	@./host_compliance_runner 39253 & \
 	PID=$$!; \
 	trap "kill $$PID 2>/dev/null || true" EXIT; \
-	sleep 0.3; \
-	cd "$(SDM_CTL_DIR)" && go run ./cmd/sdm-ctl --verify-sdm-link 127.0.0.1:49253
+	sleep 0.25; \
+	cd "$(SDM_CTL_DIR)" && go run ./cmd/sdm-ctl --verify-sdm-link 127.0.0.1:39253
 
 clean:
 	rm -f host_compliance_runner host_compliance_runner_17 *.o

@@ -366,6 +366,18 @@ struct ClockHoldPacer {
   }
 };
 
+// Validates whether a stream can be safely forwarded through ESPHome's non-bit-perfect `speaker:`
+// pipeline (`mixer` / `resampler` / software volume). Both Native DSD (`is_dsd`) and DSD-over-PCM
+// (`is_dop` 0x05/0xFA markers inside S32_LE) MUST be rejected so software gain/resampling never
+// turns DoP frames into loud white noise.
+inline bool speaker_pipeline_supports_stream(const StreamConfig &cfg, uint32_t max_pcm_rate) {
+  if (cfg.wire_format != WIRE_FMT_S16_LE && cfg.wire_format != WIRE_FMT_S24_3LE && cfg.wire_format != WIRE_FMT_S32_LE)
+    return false;
+  if (cfg.is_dsd || cfg.is_dop || cfg.channels < 1 || cfg.channels > 2)
+    return false;
+  return cfg.sample_rate >= 8000 && cfg.sample_rate <= max_pcm_rate;
+}
+
 #ifdef USE_ESP32
 
 // ============================================================================

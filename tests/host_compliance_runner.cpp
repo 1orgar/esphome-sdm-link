@@ -792,17 +792,108 @@ void run_unit_tests() {
     srv.stop_sockets();
   }
 
+  // 10. Speaker FlagDoP rejection & UPnP SSDP Input-Lock (`set_enabled(false)`) suppression + CRLF sanitization:
+  {
+    // (10a) speaker_pipeline_supports_stream accepts standard PCM, rejects Native DSD & FlagDoP!
+    StreamConfig pcm_ok{WIRE_FMT_S32_LE, 2, 176400, false, false, 5000};
+    StreamConfig dop_bad{WIRE_FMT_S32_LE, 2, 176400, false, true, 5000};
+    StreamConfig dsd_bad{WIRE_FMT_DSD_U32_BE, 2, 88200, true, false, 5000};
+    assert(speaker_pipeline_supports_stream(pcm_ok, 192000));
+    assert(!speaker_pipeline_supports_stream(dop_bad, 192000));
+    assert(!speaker_pipeline_supports_stream(dsd_bad, 192000));
+
+    // (10b) SSDP M-SEARCH responds when enabled, mutes when Input Lock `set_enabled(false)` is active,
+    // and sanitizes CRLF characters in friendly_name!
+    SimulatedCrystalI2SSink ssdp_sink(65536, DSDMode::REJECT, 192000, 0);
+    ServerConfig cfg{};
+    cfg.tcp_port = 0;
+    cfg.udp_port = 0;
+    cfg.ssdp_port = 0;  // Ephemeral SSDP port so tests never collide with host UDP :1900
+    cfg.max_pcm_rate = 192000;
+    cfg.dsd_mode = DSDMode::REJECT;
+    cfg.enable_ssdp = true;
+    cfg.friendly_name = "Living Room\r\nInjected: bad";
+    cfg.device_uuid = "53444d4c-0001-4000-8000-ssdptest0001";
+
+    SDMLinkServer srv;
+    assert(srv.init(cfg, &ssdp_sink));
+    assert(srv.start_sockets());
+    srv.set_local_ip("127.0.0.1");
+    assert(srv.bound_ssdp_port() > 0);
+
+    std::atomic<bool> stop_srv{false};
+    std::thread srv_thread([&]() {
+      while (!stop_srv.load()) {
+        srv.run_step(2);
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    int qfd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(qfd >= 0);
+    struct timeval rtv {};
+    rtv.tv_sec = 0;
+    rtv.tv_usec = 80000;  // 80 ms receive timeout
+    (void) setsockopt(qfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+
+    struct sockaddr_in saddr {};
+    saddr.sin_family = AF_INET;
+    saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    saddr.sin_port = htons(srv.bound_ssdp_port());
+
+    const char *msearch =
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 1\r\n"
+        "ST: urn:sdm-lab:service:SDMLink:1\r\n\r\n";
+
+    // Enabled -> returns HTTP/1.1 200 OK with X-SDM-LINK & sanitized single-line X-SDM-LINK-NAME
+    assert(::sendto(qfd, msearch, std::strlen(msearch), 0, reinterpret_cast<struct sockaddr *>(&saddr),
+                    sizeof(saddr)) > 0);
+    char rbuf[1024] = {};
+    ssize_t rn = ::recv(qfd, rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0);
+    std::string resp1(rbuf, static_cast<size_t>(rn));
+    assert(resp1.find("HTTP/1.1 200 OK") != std::string::npos);
+    assert(resp1.find("X-SDM-LINK: v1;port=") != std::string::npos);
+    assert(resp1.find("X-SDM-LINK-NAME: Living Room Injected: bad\r\n") != std::string::npos);
+    assert(resp1.find("\r\nInjected:") == std::string::npos);
+
+    // Disabled (Input Lock OFF) -> M-SEARCH must NOT receive any 200 OK response!
+    srv.set_enabled(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    assert(::sendto(qfd, msearch, std::strlen(msearch), 0, reinterpret_cast<struct sockaddr *>(&saddr),
+                    sizeof(saddr)) > 0);
+    rn = ::recv(qfd, rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn < 0);  // Timed out cleanly with 0 SSDP replies while disabled!
+
+    // Re-enabled -> M-SEARCH responds with 200 OK again!
+    srv.set_enabled(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    assert(::sendto(qfd, msearch, std::strlen(msearch), 0, reinterpret_cast<struct sockaddr *>(&saddr),
+                    sizeof(saddr)) > 0);
+    rn = ::recv(qfd, rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0);
+
+    ::close(qfd);
+    stop_srv.store(true);
+    srv_thread.join();
+    srv.stop_sockets();
+  }
+
   std::printf(
-      "[PASS] All C++ audio unpackers, DoP ARQ, PopBatch, Primer, Full-Pipe, Generation-SDMR & 175ms-SDMH tests passed!\n");
+      "[PASS] All C++ audio unpackers, DoP ARQ, PopBatch, Primer, Full-Pipe, Generation-SDMR, 175ms-SDMH & SSDP/Speaker tests passed!\n");
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-  run_unit_tests();
-
-  if (argc >= 2 && std::strcmp(argv[1], "--unit-only") == 0) {
-    return 0;
+  if (argc < 2 || std::strcmp(argv[1], "--unit-only") == 0) {
+    run_unit_tests();
+    if (argc >= 2) {
+      return 0;
+    }
   }
 
   uint16_t port = 49153;

@@ -242,34 +242,42 @@ void SDMLinkComponent::loop() {
       if (!ip.empty()) {
         this->server_.set_local_ip(ip);
       }
-#if defined(USE_ESP32) && defined(USE_MDNS)
-      if (this->enable_mdns_ && !this->mdns_registered_ &&
-          this->sockets_started_.load(std::memory_order_acquire)) {
-        const uint16_t actual_tcp = this->server_.bound_tcp_port();
-        const uint16_t actual_udp = this->server_.bound_udp_port();
-        const std::string dsd_str = std::to_string(this->effective_dsd_mult_);
-        const std::string pcm_str = std::to_string(this->max_pcm_rate_);
-        mdns_txt_item_t txt_items[6] = {
-            {"proto", "sdmlink-v1"},
-            {"udp", "iso"},
-            {"mtu", "1360"},
-            {"features", "reconfig,clock-hold,stream-crc"},
-            {"dsd", dsd_str.c_str()},
-            {"pcm", pcm_str.c_str()},
-        };
-        // Official IANA Service Name Registry assignment [IANA #1499563]: sdmlink (tcp & udp)
-        if (mdns_service_add(nullptr, "_sdmlink", "_tcp", actual_tcp, txt_items, 6) == ESP_OK) {
-          (void) mdns_service_add(nullptr, "_sdmlink", "_udp", actual_udp, txt_items, 6);
-          this->mdns_registered_ = true;
-          ESP_LOGI(TAG, "Registered IANA mDNS services _sdmlink._tcp:%u & _sdmlink._udp:%u",
-                   static_cast<unsigned>(actual_tcp), static_cast<unsigned>(actual_udp));
-        }
-      }
-#endif
     }
   }
 
   const TelemetrySnapshot snap = this->server_.get_telemetry();
+
+#if defined(USE_ESP32) && defined(USE_MDNS)
+  if (this->enable_mdns_ && this->network_ready_.load(std::memory_order_relaxed) &&
+      this->sockets_started_.load(std::memory_order_acquire)) {
+    if (snap.enabled && !this->mdns_registered_) {
+      const uint16_t actual_tcp = this->server_.bound_tcp_port();
+      const uint16_t actual_udp = this->server_.bound_udp_port();
+      const std::string dsd_str = std::to_string(this->effective_dsd_mult_);
+      const std::string pcm_str = std::to_string(this->max_pcm_rate_);
+      mdns_txt_item_t txt_items[6] = {
+          {"proto", "sdmlink-v1"},
+          {"udp", "iso"},
+          {"mtu", "1360"},
+          {"features", "reconfig,clock-hold,stream-crc"},
+          {"dsd", dsd_str.c_str()},
+          {"pcm", pcm_str.c_str()},
+      };
+      // Official IANA Service Name Registry assignment [IANA #1499563]: sdmlink (tcp & udp)
+      if (mdns_service_add(nullptr, "_sdmlink", "_tcp", actual_tcp, txt_items, 6) == ESP_OK) {
+        (void) mdns_service_add(nullptr, "_sdmlink", "_udp", actual_udp, txt_items, 6);
+        this->mdns_registered_ = true;
+        ESP_LOGI(TAG, "Registered IANA mDNS services _sdmlink._tcp:%u & _sdmlink._udp:%u",
+                 static_cast<unsigned>(actual_tcp), static_cast<unsigned>(actual_udp));
+      }
+    } else if (!snap.enabled && this->mdns_registered_) {
+      (void) mdns_service_remove("_sdmlink", "_tcp");
+      (void) mdns_service_remove("_sdmlink", "_udp");
+      this->mdns_registered_ = false;
+      ESP_LOGI(TAG, "Unpublished IANA mDNS services _sdmlink._tcp & _sdmlink._udp (input locked)");
+    }
+  }
+#endif
 
   // Fire ESPHome automation triggers on main thread
   if (!this->first_publish_) {

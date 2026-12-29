@@ -439,6 +439,7 @@ struct TelemetrySnapshot {
 struct ServerConfig {
   uint16_t tcp_port{kDefaultPort};
   uint16_t udp_port{kDefaultPort};
+  uint16_t ssdp_port{1900};  // Default UPnP SSDP port 1900 (0 = ephemeral port for unit tests)
   uint32_t max_pcm_rate{384000};
   uint16_t max_dsd_multiplier{0};  // 0, 64, 128, 256, 512
   uint16_t max_channels{2};
@@ -484,6 +485,7 @@ class SDMLinkServer {
 
   uint16_t bound_tcp_port() const { return this->bound_tcp_port_.load(std::memory_order_relaxed); }
   uint16_t bound_udp_port() const { return this->bound_udp_port_.load(std::memory_order_relaxed); }
+  uint16_t bound_ssdp_port() const { return this->bound_ssdp_port_.load(std::memory_order_relaxed); }
   bool reorder_using_psram() const { return this->reorder_ring_.using_psram(); }
 
   TelemetrySnapshot get_telemetry() const;
@@ -519,6 +521,7 @@ class SDMLinkServer {
   bool start_ssdp_socket();
   void handle_ssdp_readable();
   void send_ssdp_alive();
+  void send_ssdp_byebye();
   std::string build_x_sdm_link_header() const;
 
   ServerConfig cfg_{};
@@ -532,6 +535,7 @@ class SDMLinkServer {
 
   std::atomic<uint16_t> bound_tcp_port_{0};
   std::atomic<uint16_t> bound_udp_port_{0};
+  std::atomic<uint16_t> bound_ssdp_port_{0};
   std::atomic<bool> enabled_{true};
   std::atomic<bool> disconnect_requested_{false};
   std::atomic<bool> stats_reset_requested_{false};
@@ -551,7 +555,9 @@ class SDMLinkServer {
   uint64_t clock_hold_until_us_{0};
   uint64_t last_beacon_us_{0};
   uint64_t last_ssdp_alive_us_{0};
+  uint64_t ssdp_followup_alive_us_{0};
   bool ssdp_joined_{false};
+  bool ssdp_was_enabled_{true};
 
   uint64_t seg_wire_bytes_{0};
   uint64_t seg_packets_{0};

@@ -611,11 +611,7 @@ void ESPHomeSpeakerAudioSink::shutdown() {
 }
 
 bool ESPHomeSpeakerAudioSink::supports(const StreamConfig &cfg) const {
-  if (cfg.wire_format != WIRE_FMT_S16_LE && cfg.wire_format != WIRE_FMT_S24_3LE && cfg.wire_format != WIRE_FMT_S32_LE)
-    return false;
-  if (cfg.is_dsd || cfg.channels < 1 || cfg.channels > 2)
-    return false;
-  return cfg.sample_rate >= 8000 && cfg.sample_rate <= this->max_pcm_rate_;
+  return speaker_pipeline_supports_stream(cfg, this->max_pcm_rate_);
 }
 
 bool ESPHomeSpeakerAudioSink::configure_stream(const StreamConfig &cfg, bool &out_gapless) {
